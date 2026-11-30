@@ -6,11 +6,11 @@
   "read_only": false,
   "subject": {
     "schema": "GitCanarySubject/v1",
-    "commit": "66e41f482c5502ccbd0291a3c1baddb596bf0888",
-    "tree": "4e7b619b9993f5d38cd8a1fce21df13ac8e7dcb6",
+    "commit": "cc37a68356575481b61c0c4ba7dbd2ee835f2314",
+    "tree": "85da63ec736c1dedcd19af4f4abb6b462760a623",
     "evidence": {
       "path": "source.json",
-      "sha256": "e6df22f7260ea26d2b8e2c12fb01043cbd34311950de557ef63e56a54cf4c842",
+      "sha256": "29ed757061e65a994c73977b2cd8d13ef07ec4a879a7ed1c73280dee51553283",
       "source_field": "commit"
     }
   },
@@ -56,7 +56,7 @@
         },
         {
           "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/tests/test_deploy_workflow_contract.py",
-          "sha256": "bcc87fc1f44406a11b3dddee489c7241417afc2bd9eeef3e10102cbeb276fd64"
+          "sha256": "8f67df7dd4471046aaca52a6736c7c02409f579b095baf7c52d265025efa99ce"
         }
       ],
       "expect": {
@@ -114,7 +114,7 @@
         },
         {
           "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/tests/test_deploy_workflow_contract.py",
-          "sha256": "bcc87fc1f44406a11b3dddee489c7241417afc2bd9eeef3e10102cbeb276fd64"
+          "sha256": "8f67df7dd4471046aaca52a6736c7c02409f579b095baf7c52d265025efa99ce"
         }
       ],
       "expect": {
@@ -179,7 +179,7 @@
         },
         {
           "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/tests/test_deploy_workflow_contract.py",
-          "sha256": "bcc87fc1f44406a11b3dddee489c7241417afc2bd9eeef3e10102cbeb276fd64"
+          "sha256": "8f67df7dd4471046aaca52a6736c7c02409f579b095baf7c52d265025efa99ce"
         }
       ],
       "expect": {
@@ -232,7 +232,7 @@
         },
         {
           "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/tests/test_deploy_workflow_contract.py",
-          "sha256": "bcc87fc1f44406a11b3dddee489c7241417afc2bd9eeef3e10102cbeb276fd64"
+          "sha256": "8f67df7dd4471046aaca52a6736c7c02409f579b095baf7c52d265025efa99ce"
         }
       ],
       "expect": {

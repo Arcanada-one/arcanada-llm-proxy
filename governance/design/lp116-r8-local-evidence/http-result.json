@@ -1,6 +1,6 @@
 {
- "base_url": "http://127.0.0.1:40575",
- "captured_at_utc": "2026-11-30T21:05:42Z",
+ "base_url": "http://127.0.0.1:40217",
+ "captured_at_utc": "2026-11-30T21:14:59Z",
  "card": "AUP-GRAPH-008",
  "contract_ref": "contracts/graph-verified-change/observed-edges-and-deploy-gate.v1.json",
  "counters": {
@@ -14,7 +14,7 @@
    "probe_ids": [
     "health"
    ],
-   "reason": "health: key `release_sha` present; key `image_digest` present; resident version 66e41f482c5502ccbd0291a3c1baddb596bf0888",
+   "reason": "health: key `release_sha` present; key `image_digest` present; resident version cc37a68356575481b61c0c4ba7dbd2ee835f2314",
    "verdict": "verified"
   },
   {
@@ -33,55 +33,55 @@
  "mutating_owner": "FINISH author lane",
  "phase": "pre",
  "plan": {
-  "digest": "sha256:8a77ca70f9b80164bf4f1f296692b67224a4a638018090652fe82dc39c3f7c3c",
+  "digest": "sha256:11b0411b3bb3d589eeb093c1b1c6cd390ce1c35f0aa434d6937ccc834d9979f0",
   "id": "lp116-r8-local-asgi",
   "path": "/home/dev/aup/claude-work/rv-d285b/lp116-r8-evidence/canary/http-plan.json"
  },
  "probes": [
   {
    "body_bytes": 179,
-   "body_sha256": "sha256:190816896140b208b2011272e1190d93f9f6f03abdbe692e108fc4f8d49c1a85",
-   "elapsed_ms": 15,
+   "body_sha256": "sha256:54f3ca5ad4134ac1ee1181446da274af6e38db988a74977744e68c5b9a8d8398",
+   "elapsed_ms": 30,
    "id": "health",
    "method": "GET",
-   "observed_version": "66e41f482c5502ccbd0291a3c1baddb596bf0888",
+   "observed_version": "cc37a68356575481b61c0c4ba7dbd2ee835f2314",
    "outcome": "verified",
-   "reason": "key `release_sha` present; key `image_digest` present; resident version 66e41f482c5502ccbd0291a3c1baddb596bf0888",
+   "reason": "key `release_sha` present; key `image_digest` present; resident version cc37a68356575481b61c0c4ba7dbd2ee835f2314",
    "status": 200,
-   "url": "http://127.0.0.1:40575/health"
+   "url": "http://127.0.0.1:40217/health"
   },
   {
    "body_bytes": 44,
    "body_sha256": "sha256:b2edd090947848c09009ce625a0e87b299540d76cefe36f627c4dff669fdb6f2",
-   "elapsed_ms": 9,
+   "elapsed_ms": 7,
    "id": "chat-auth",
    "method": "POST",
    "outcome": "verified",
    "reason": "",
    "status": 401,
-   "url": "http://127.0.0.1:40575/v1/chat/completions"
+   "url": "http://127.0.0.1:40217/v1/chat/completions"
   },
   {
    "body_bytes": 126,
    "body_sha256": "sha256:5f79f40bb90371fccd23e5a1e79dc9cd656b84e98898a81fdf64961e16a8bff2",
-   "elapsed_ms": 7,
+   "elapsed_ms": 8,
    "id": "chat-strict-boolean",
    "method": "POST",
    "outcome": "verified",
    "reason": "",
    "status": 422,
-   "url": "http://127.0.0.1:40575/v1/chat/completions?fixture=bad-boolean"
+   "url": "http://127.0.0.1:40217/v1/chat/completions?fixture=bad-boolean"
   },
   {
    "body_bytes": 410,
-   "body_sha256": "sha256:671c15ae2d173aa42ddcd4ead3424569a3174dc901e2714a1780dd773693f59e",
-   "elapsed_ms": 37,
+   "body_sha256": "sha256:b660eb0a87a66adeb629d197f8417a6f740786074d25aed809f0407e1f788516",
+   "elapsed_ms": 101,
    "id": "chat-local-success",
    "method": "POST",
    "outcome": "verified",
    "reason": "key `choices` present",
    "status": 200,
-   "url": "http://127.0.0.1:40575/v1/chat/completions?fixture=success"
+   "url": "http://127.0.0.1:40217/v1/chat/completions?fixture=success"
   }
  ],
  "producer": {
@@ -90,20 +90,20 @@
  },
  "provisional_until_fable_review": true,
  "read_only": false,
- "resident_version": "66e41f482c5502ccbd0291a3c1baddb596bf0888",
+ "resident_version": "cc37a68356575481b61c0c4ba7dbd2ee835f2314",
  "rules": [
   "C3 a probe that could not run is not_measured, never verified",
   "C4 probes are read-only unless the plan declares mutating with an owner"
  ],
  "schema": "CanaryResult/v1",
  "subject": {
-  "commit": "66e41f482c5502ccbd0291a3c1baddb596bf0888",
+  "commit": "cc37a68356575481b61c0c4ba7dbd2ee835f2314",
   "evidence": {
    "path": "source.json",
-   "sha256": "e6df22f7260ea26d2b8e2c12fb01043cbd34311950de557ef63e56a54cf4c842",
+   "sha256": "29ed757061e65a994c73977b2cd8d13ef07ec4a879a7ed1c73280dee51553283",
    "source_field": "commit"
   },
   "schema": "GitCanarySubject/v1",
-  "tree": "4e7b619b9993f5d38cd8a1fce21df13ac8e7dcb6"
+  "tree": "85da63ec736c1dedcd19af4f4abb6b462760a623"
  }
 }

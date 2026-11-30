@@ -3,15 +3,15 @@
   "id": "lp116-r8-local-asgi",
   "owner": "FINISH author lane",
   "environment": "candidate-local",
-  "base_url": "http://127.0.0.1:40575",
+  "base_url": "http://127.0.0.1:40217",
   "api_key_env": "LP_LOCAL_CANARY_BEARER",
   "subject": {
     "schema": "GitCanarySubject/v1",
-    "commit": "66e41f482c5502ccbd0291a3c1baddb596bf0888",
-    "tree": "4e7b619b9993f5d38cd8a1fce21df13ac8e7dcb6",
+    "commit": "cc37a68356575481b61c0c4ba7dbd2ee835f2314",
+    "tree": "85da63ec736c1dedcd19af4f4abb6b462760a623",
     "evidence": {
       "path": "source.json",
-      "sha256": "e6df22f7260ea26d2b8e2c12fb01043cbd34311950de557ef63e56a54cf4c842",
+      "sha256": "29ed757061e65a994c73977b2cd8d13ef07ec4a879a7ed1c73280dee51553283",
       "source_field": "commit"
     }
   },
