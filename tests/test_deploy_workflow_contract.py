@@ -603,10 +603,14 @@ def test_workflow_children_receive_no_credentials(
         stub.write_text(guard)
         stub.chmod(0o700)
     trace_path = tmp_path / "trace"
+    # setup-python's cached interpreter may need this to resolve libpython.
+    loader_path = os.environ.get("LD_LIBRARY_PATH")
+    loader_environment = {} if loader_path is None else {"LD_LIBRARY_PATH": loader_path}
     result = subprocess.run(
         ["/bin/bash", "-c", "\n".join(lines)],
         cwd=ROOT, text=True, capture_output=True, timeout=10, check=False,
         env={
+            **loader_environment,
             "PATH": f"{tmp_path}:{os.environ['PATH']}",
             "TRACE": str(trace_path), "GITHUB_OUTPUT": str(tmp_path / "output"),
             "GITHUB_API_URL": "https://api.example.invalid", "GITHUB_REPOSITORY": "Example/llm-proxy",
