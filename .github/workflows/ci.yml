@@ -86,6 +86,7 @@ jobs:
           context: .
           push: true
           tags: ghcr.io/arcanada-one/arcanada-llm-proxy:${{ github.sha }}
+          build-args: SOURCE_REVISION=${{ github.sha }}
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             io.arcanada.release_sha=${{ github.sha }}
@@ -146,3 +147,5 @@ jobs:
           test "$(docker image inspect --format \
             '{{ index .Config.Labels "io.arcanada.release_sha" }}' \
             "${image}")" = "${RELEASE_SHA}"
+          test "$(docker run --rm --network none --entrypoint /bin/cat \
+            "${image}" /app/app/source-revision)" = "${RELEASE_SHA}"

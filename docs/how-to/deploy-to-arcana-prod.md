@@ -1,8 +1,11 @@
 # Deploy Arcanada LLM Proxy to arcana-prod
 
 Merging or pushing `main` builds, tests, publishes and verifies an immutable
-GHCR image. When that exact main-push CI attempt succeeds, `Production deploy`
-uses its verified digest to enter the existing GitHub `production` environment.
+GHCR image. Automatic deployment is off by default. After Root qualifies the
+installed broker, sudo and registry login grants, set the repository variable
+`LLM_PROXY_AUTO_DEPLOY_ENABLED=true`. The successful exact main-push CI attempt
+can then start `Production deploy` in the existing GitHub `production`
+environment.
 Deployment runs are serialized on self-hosted runners. The workflow checks the
 live main tip before GHCR authorization and again before calling the root broker.
 Superseded automatic runs skip cutover. An unavailable or invalid GitHub API
@@ -115,7 +118,10 @@ the root bootstrap channel. Store it in root's Docker credential store (normally
 `--password-stdin`; never pass it through workflow inputs, command arguments,
 the runner environment, or a workspace file. This keeps the existing broker
 design: root pulls the exact digest after validating the CI publication proof;
-the runner never receives Docker socket access or package-pull credentials.
+the runner has no Docker socket access and receives only a separate short-lived
+GitHub token for its login step. Qualify the existing
+`/usr/local/sbin/auth-arcana-ghcr-login` helper and its sudo grant separately
+from the root broker install.
 
 The installer creates:
 
@@ -160,11 +166,19 @@ Inside the root boundary the broker:
 5. enables and starts the recurring rollback watchdog before the first
    destructive rename, so the timer survives a host reboot;
 6. starts the candidate on loopback port 4000 and both reviewed networks;
-7. requires container health plus `GET /health = 200`.
+7. requires container health and an HTTP 200 response whose `release_sha` and
+   `image_digest` exactly match the authorized release. CI verifies the SHA
+   baked into the image. The broker supplies the resolved manifest digest to
+   the container at creation and verifies the Docker image reference as well
+   as the value returned by the service.
 
 After a cutover attempt, the final workflow job performs another health check and writes the root-only
-commit record. Until that commit exists, a failed health probe or the
-ten-minute deadline restores the retained container automatically.
+commit record. Workflow commit and rollback require a pending activation
+whose recorded ID matches the current deployment run and attempt. A repeated
+request for an already committed SHA and digest leaves the release untouched.
+Until the commit exists, a failed health probe or the ten-minute deadline
+restores the retained container automatically. Keep automatic deployment
+disabled until Root installs the updated broker from the reviewed checkout.
 
 ## Inspect or roll back
 

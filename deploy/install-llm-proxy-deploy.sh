@@ -451,7 +451,7 @@ sudo_policy_expected_grant() {
     ci-runner-ci)
       # sudo -l renders the NOSETENV tag before NOPASSWD on the deployment host.
       printf '%s\n' \
-        '    (root) NOSETENV: NOPASSWD: /usr/local/sbin/arcanada-llm-proxy-deploy verify-bundle *, /usr/local/sbin/arcanada-llm-proxy-deploy preflight, /usr/local/sbin/arcanada-llm-proxy-deploy deploy *, /usr/local/sbin/arcanada-llm-proxy-deploy health *, /usr/local/sbin/arcanada-llm-proxy-deploy commit *, /usr/local/sbin/arcanada-llm-proxy-deploy rollback *, /usr/local/sbin/arcanada-llm-proxy-deploy status *'
+        '    (root) NOSETENV: NOPASSWD: /usr/local/sbin/arcanada-llm-proxy-deploy verify-bundle *, /usr/local/sbin/arcanada-llm-proxy-deploy preflight, /usr/local/sbin/arcanada-llm-proxy-deploy deploy * * * *, /usr/local/sbin/arcanada-llm-proxy-deploy health *, /usr/local/sbin/arcanada-llm-proxy-deploy commit * *, /usr/local/sbin/arcanada-llm-proxy-deploy rollback * *, /usr/local/sbin/arcanada-llm-proxy-deploy status *'
       ;;
     ci-runner) return 0 ;;
     *) return 1 ;;
@@ -585,7 +585,7 @@ require_runner_cannot_invoke_broker() {
         command_args=("$broker" "$action")
         ;;
       deploy)
-        command_args=("$broker" "$action" "$sample_release" "sha256:$sample_digest" "$sample_run")
+        command_args=("$broker" "$action" "$sample_release" "sha256:$sample_digest" "$sample_run" "1-1")
         ;;
       health|commit|rollback)
         command_args=("$broker" "$action" "$sample_release")
@@ -599,6 +599,10 @@ require_runner_cannot_invoke_broker() {
     else
       probe_status=$?
       return "$probe_status"
+    fi
+    if [[ "$action" == commit || "$action" == rollback ]]; then
+      require_sudo_command_denied "$runner_user" "$broker" "$action" "$sample_release" "1-1" ||
+        return $?
     fi
   done
 }
@@ -875,7 +879,7 @@ systemd-analyze verify \
 
 {
   printf '%s\n' \
-    'Cmnd_Alias ARCANADA_LLM_PROXY_DEPLOY = /usr/local/sbin/arcanada-llm-proxy-deploy verify-bundle *, /usr/local/sbin/arcanada-llm-proxy-deploy preflight, /usr/local/sbin/arcanada-llm-proxy-deploy deploy *, /usr/local/sbin/arcanada-llm-proxy-deploy health *, /usr/local/sbin/arcanada-llm-proxy-deploy commit *, /usr/local/sbin/arcanada-llm-proxy-deploy rollback *, /usr/local/sbin/arcanada-llm-proxy-deploy status *'
+    'Cmnd_Alias ARCANADA_LLM_PROXY_DEPLOY = /usr/local/sbin/arcanada-llm-proxy-deploy verify-bundle *, /usr/local/sbin/arcanada-llm-proxy-deploy preflight, /usr/local/sbin/arcanada-llm-proxy-deploy deploy * * * *, /usr/local/sbin/arcanada-llm-proxy-deploy health *, /usr/local/sbin/arcanada-llm-proxy-deploy commit * *, /usr/local/sbin/arcanada-llm-proxy-deploy rollback * *, /usr/local/sbin/arcanada-llm-proxy-deploy status *'
   printf '%s\n' \
     'ci-runner-ci ALL=(root) NOPASSWD:NOSETENV: ARCANADA_LLM_PROXY_DEPLOY'
 } >"$sudoers_tmp"

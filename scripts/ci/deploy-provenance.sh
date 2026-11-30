@@ -4,15 +4,19 @@ set -euo pipefail
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 github_json() {
-  [[ -n "${GH_TOKEN:-}" && "$GH_TOKEN" != *$'\r'* && "$GH_TOKEN" != *$'\n'* ]] ||
+  local response
+  [[ -n "${api_token:-}" && "$api_token" != *$'\r'* && "$api_token" != *$'\n'* ]] ||
     fail 'GitHub API credential is missing or invalid'
-  printf 'Authorization: Bearer %s\n' "$GH_TOKEN" |
-    env -u GH_TOKEN curl --disable --fail --silent --show-error --noproxy '*' \
+  response="$(printf 'Authorization: Bearer %s\n' "$api_token" |
+    curl --disable --fail --silent --show-error --noproxy '*' \
       --connect-timeout 5 --max-time 20 --header @- \
+      --write-out '\n%{http_code}' \
       --header 'Accept: application/vnd.github+json' \
       --header 'X-GitHub-Api-Version: 2022-11-28' \
       --header 'Cache-Control: no-cache' \
-      "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/$1"
+      "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/$1")" || return 1
+  [[ "$response" == *$'\n200' ]] || return 1
+  printf '%s' "${response%$'\n200'}"
 }
 
 current_tip() {
@@ -22,7 +26,7 @@ current_tip() {
   tip="$(jq -ers '
     select(length == 1) | .[0] |
     select(.ref == "refs/heads/main" and .object.type == "commit") |
-    .object.sha | strings | select(test("^[0-9a-f]{40}$"))
+    .object.sha | strings | select(length == 40 and test("^[0-9a-f]{40}$"))
   ' <<<"$response")" || fail 'invalid live main tip response'
   if [[ "$tip" == "$release" ]]; then
     printf 'true\n'
@@ -75,7 +79,10 @@ resolve_run() {
     fail 'could not read exact CI attempt jobs'
   jq -es '
     select(length == 1) | .[0] |
+    type == "object" and (.jobs | type == "array") and
+    (.total_count | type == "number") and
     (.total_count == (.jobs | length)) and
+    all(.jobs[]; type == "object" and (.name | type == "string")) and
     ([.jobs[] | select(.name == "publish-image" or .name == "verify-published-image")] |
       length == 2 and
       ([.[].name] | sort == ["publish-image", "verify-published-image"]) and
@@ -93,7 +100,7 @@ published_digest() {
     --arg attempt "$CI_RUN_ATTEMPT" '
     select(length == 1) | .[0] |
     select(.release_sha == $release and .ci_run_id == $id and .ci_run_attempt == $attempt) |
-    .image_digest | strings | select(test("^sha256:[0-9a-f]{64}$"))
+    .image_digest | strings | select(length == 71 and test("^sha256:[0-9a-f]{64}$"))
   ' "$manifest")" || fail 'publication identity does not match this CI run attempt'
   if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$digest" != "$MANUAL_IMAGE_DIGEST" ]]; then
     fail 'manual digest differs from the verified CI publication'
@@ -101,6 +108,10 @@ published_digest() {
   printf 'image_digest=%s\n' "$digest" >>"$GITHUB_OUTPUT"
 }
 
+unset GH_TOKEN GHCR_TOKEN DEPLOY_CAPABILITY LLM_PROXY_DEPLOY_CAPABILITY api_token
+if [[ "${1:-}" == resolve || "${1:-}" == current ]]; then
+  IFS= read -r api_token || fail 'GitHub API credential is missing from stdin'
+fi
 case "${1:-}" in
   resolve) resolve_run ;;
   current) current_tip "$2" ;;

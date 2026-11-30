@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import json
 import pathlib
 import subprocess
 
@@ -193,9 +194,11 @@ def test_bootstrap_capability_hash_refuses_unsafe_file_type(
 @pytest.mark.parametrize(
     ("command_name", "arguments"),
     [
-        ("deploy", ["a" * 40, "sha256:" + "b" * 64, "123"]),
+        ("deploy", ["a" * 40, "sha256:" + "b" * 64, "123", "345-2"]),
         ("commit", ["a" * 40]),
         ("rollback", ["a" * 40]),
+        ("commit", ["a" * 40, "345-2"]),
+        ("rollback", ["a" * 40, "345-2"]),
     ],
 )
 def test_every_runner_invokable_mutator_requires_capability_before_action(
@@ -586,8 +589,9 @@ def test_deploy_arms_watchdog_before_destructive_rename(
     )
     monkeypatch.setattr(broker, "wait_for_health", lambda: True)
     monkeypatch.setattr(broker, "command", lambda args, **_kwargs: calls.append(list(args)))
+    monkeypatch.setattr(broker, "health", lambda _release: None)
 
-    broker.deploy(release, digest, "123")
+    broker.deploy(release, digest, "123", "345-2")
 
     watchdog_start = [
         broker.SYSTEMCTL,
@@ -619,6 +623,7 @@ def test_candidate_command_has_only_reviewed_runtime_surfaces() -> None:
         "--name",
     ]
     assert command[-1] == image
+    assert f"LLM_PROXY_IMAGE_DIGEST={image.split('@')[1]}" in command
     assert ["--publish", "127.0.0.1:4000:4000"] == command[
         command.index("--publish") : command.index("--publish") + 2
     ]
@@ -633,3 +638,71 @@ def test_candidate_command_has_only_reviewed_runtime_surfaces() -> None:
     ]
     log_opts = [command[i + 1] for i, part in enumerate(command) if part == "--log-opt"]
     assert log_opts == ["max-size=10m", "max-file=3"]
+
+
+@pytest.mark.parametrize(("committed", "activation", "mutates"), [
+    (True, "345-1", False),
+    (True, "345-2", False),
+    (False, "345-1", False),
+    (False, "345-2", True),
+])
+def test_workflow_rollback_binds_pending_state_to_activation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path,
+    committed: bool, activation: str, mutates: bool,
+) -> None:
+    broker = load_broker()
+    release = "a" * 40
+    record = tmp_path / "release.json"
+    record.touch()
+    state = {
+        "release_sha": release, "activation_id": activation,
+        "committed": committed, "status": "committed" if committed else "deployed",
+        "image": f"{broker.IMAGE_REPOSITORY}@sha256:" + "b" * 64,
+    }
+    monkeypatch.setattr(broker, "deploy_lock", contextlib.nullcontext)
+    monkeypatch.setattr(broker, "require_deploy_capability", lambda: None)
+    monkeypatch.setattr(broker, "preflight", lambda: None)
+    monkeypatch.setattr(broker, "release_path", lambda _release: record)
+    monkeypatch.setattr(broker, "load_release", lambda _release: state)
+    monkeypatch.setattr(broker, "command", lambda *_a, **_k: pytest.fail("unexpected Docker mutation"))
+    if committed:
+        broker.deploy(release, "sha256:" + "b" * 64, "123", "345-2")
+    restored = []
+    monkeypatch.setattr(broker, "recover_after_deploy_error", lambda *_: restored.append(release))
+    broker.rollback(release, "345-2")
+    assert restored == ([release] if mutates else [])
+    if not mutates:
+        monkeypatch.setattr(broker, "atomic_json", lambda *_: pytest.fail("unexpected record write"))
+        broker.commit(release, "345-2")
+
+
+@pytest.mark.parametrize(("reported_sha", "reported_digest", "expected"), [
+    ("a" * 40, "sha256:" + "b" * 64, True),
+    ("c" * 40, "sha256:" + "b" * 64, False),
+    ("a" * 40, "sha256:" + "c" * 64, False),
+    (None, None, False),
+])
+def test_broker_health_proves_served_sha_and_digest(
+    monkeypatch: pytest.MonkeyPatch, reported_sha: str | None, reported_digest: str | None, expected: bool,
+) -> None:
+    broker = load_broker()
+
+    class Response:
+        status = 200
+
+        def read(self, limit):
+            assert limit == 8193
+            return json.dumps({
+                "status": "ok", "release_sha": reported_sha, "image_digest": reported_digest,
+            }).encode()
+
+    class Opener:
+        def open(self, *_args, **_kwargs):
+            return contextlib.nullcontext(Response())
+
+    monkeypatch.setattr(broker.urllib.request, "build_opener", lambda *_args: Opener())
+    state = {
+        "activation_id": "345-2", "release_sha": "a" * 40,
+        "image": f"{broker.IMAGE_REPOSITORY}@sha256:" + "b" * 64,
+    }
+    assert broker.release_health_ok(state) is expected

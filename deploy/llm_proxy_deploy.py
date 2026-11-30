@@ -43,6 +43,7 @@ RELEASE_RE = re.compile(r"^[0-9a-f]{40}$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 RUN_ID_RE = re.compile(r"^[1-9][0-9]{0,19}$")
+ACTIVATION_ID_RE = re.compile(r"[1-9][0-9]{0,19}-[1-9][0-9]{0,9}")
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 CAPABILITY_LINE_RE = re.compile(r"^[0-9a-f]{64}\n$")
 
@@ -72,6 +73,7 @@ IMAGE_ENV_KEYS = {
     "PYTHON_GET_PIP_URL",
     "PYTHON_SHA256",
     "PYTHON_VERSION",
+    "LLM_PROXY_IMAGE_DIGEST",
 }
 # Bounded json-file logs: the default driver config is unbounded and the
 # /health probe alone wrote ~18 MB in a week on the live host (2026-11-03).
@@ -373,14 +375,21 @@ def container_exists(name: str) -> bool:
     return command_ok([DOCKER, "container", "inspect", name])
 
 
-def local_health_ok() -> bool:
+def local_health_ok(release_sha: str | None = None, image_digest: str | None = None) -> bool:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(LOCAL_HEALTH_URL, timeout=5) as response:
             if response.status != 200:
                 return False
-            payload = json.loads(response.read())
-            return isinstance(payload, dict) and payload.get("status") == "ok"
+            body = response.read(8193)
+            if len(body) > 8192:
+                return False
+            payload = json.loads(body)
+            if not isinstance(payload, dict) or payload.get("status") != "ok":
+                return False
+            return release_sha is None or (
+                payload.get("release_sha") == release_sha and payload.get("image_digest") == image_digest
+            )
     except (OSError, TimeoutError, ValueError):
         return False
 
@@ -443,6 +452,8 @@ def candidate_create_command(image: str, env_path: pathlib.Path) -> list[str]:
         *LOG_OPTIONS,
         "--env-file",
         str(env_path),
+        "--env",
+        f"LLM_PROXY_IMAGE_DIGEST={image.removeprefix(f'{IMAGE_REPOSITORY}@')}",
         "--publish",
         "127.0.0.1:4000:4000",
         "--network",
@@ -515,9 +526,13 @@ def rollback_locked(release_sha: str, state: dict[str, Any]) -> None:
         backup_document = inspect_container(backup)
         if backup_document.get("Image") != old_image_id:
             raise DeployError("rollback image identity differs from release state")
+        current_exists = container_exists(CONTAINER)
+        if current_exists and "activation_id" in state:
+            if inspect_container().get("Config", {}).get("Image") != state.get("image"):
+                raise DeployError("running container is outside this activation")
         state["status"] = "restoring"
         atomic_json(release_path(release_sha), state)
-        if container_exists(CONTAINER):
+        if current_exists:
             command([DOCKER, "container", "rm", "--force", CONTAINER])
         command([DOCKER, "container", "rename", backup, CONTAINER])
     elif state.get("status") == "restoring" and container_exists(CONTAINER):
@@ -551,8 +566,12 @@ def recover_after_deploy_error(release_sha: str, state: dict[str, Any]) -> None:
     if (isinstance(backup, str) and container_exists(backup)) or state.get("status") == "restoring":
         rollback_locked(release_sha, state)
         return
+    if state.get("status") != "preparing":
+        raise DeployError("rollback container is unavailable")
     if not container_exists(CONTAINER):
         raise DeployError("pre-cutover failure left no production container")
+    if "activation_id" in state and inspect_container().get("Image") != state.get("old_image_id"):
+        raise DeployError("pre-cutover container differs from the retained image")
     stop_timer(release_sha)
     state.update(
         {
@@ -564,14 +583,43 @@ def recover_after_deploy_error(release_sha: str, state: dict[str, Any]) -> None:
     atomic_json(release_path(release_sha), state)
 
 
-def deploy(release_sha: str, image_digest: str, ci_run_id: str) -> None:
+def validate_activation_id(value: str) -> str:
+    if ACTIVATION_ID_RE.fullmatch(value) is None:
+        raise ValueError("activation_id must be a deployment run ID and attempt")
+    return value
+
+
+def owned_pending_release(release: str, activation_id: str) -> dict[str, Any] | None:
+    validate_activation_id(activation_id)
+    if not release_path(release).exists():
+        return None
+    state = load_release(release)
+    if (
+        state.get("activation_id") == activation_id
+        and state.get("committed") is False
+        and state.get("status") in {"preparing", "deployed", "restoring"}
+    ):
+        return state
+    return None
+
+
+def deploy(release_sha: str, image_digest: str, ci_run_id: str, activation_id: str) -> None:
     require_deploy_capability()
     release = validate_release(release_sha)
     image = validate_image_digest(image_digest)
     run_id = validate_run_id(ci_run_id)
+    activation = validate_activation_id(activation_id)
     with deploy_lock():
         preflight()
         if release_path(release).exists():
+            existing = load_release(release)
+            if (
+                existing.get("committed") is True
+                and existing.get("status") == "committed"
+                and existing.get("image") == image
+            ):
+                print(f"LLM_PROXY_DEPLOY_ALREADY_COMMITTED release_sha={release}")
+                return
             raise DeployError("release state already exists")
         backup = rollback_container_name(release)
         if container_exists(backup):
@@ -589,6 +637,7 @@ def deploy(release_sha: str, image_digest: str, ci_run_id: str) -> None:
         env_path = environment_path(release)
         atomic_environment(env_path, runtime_env)
         state: dict[str, Any] = {
+            "activation_id": activation,
             "ci_run_id": run_id,
             "committed": False,
             "deadline": int(time.time()) + WATCHDOG_DEADLINE_SECONDS,
@@ -619,7 +668,7 @@ def deploy(release_sha: str, image_digest: str, ci_run_id: str) -> None:
             command([DOCKER, "container", "start", CONTAINER])
             if not wait_for_health():
                 raise DeployError("new container failed its health gate")
-            validate_runtime_topology(inspect_container())
+            health(release)
             state.update({"deployed_at": int(time.time()), "status": "deployed"})
             atomic_json(release_path(release), state)
         except BaseException:
@@ -628,10 +677,17 @@ def deploy(release_sha: str, image_digest: str, ci_run_id: str) -> None:
         print(f"LLM_PROXY_DEPLOY_PASS release_sha={release} image_digest={image_digest} ci_run_id={run_id}")
 
 
-def rollback(release_sha: str) -> None:
+def rollback(release_sha: str, activation_id: str | None = None) -> None:
     require_deploy_capability()
     release = validate_release(release_sha)
     with deploy_lock():
+        if activation_id is not None:
+            owned = owned_pending_release(release, activation_id)
+            if owned is None:
+                print(f"LLM_PROXY_ROLLBACK_NO_OWNED_ACTIVATION release_sha={release}")
+                return
+            recover_after_deploy_error(release, owned)
+            return
         state = load_release(release)
         if state.get("status") == "rolled_back":
             print(f"LLM_PROXY_ROLLBACK_ALREADY_APPLIED release_sha={release}")
@@ -647,16 +703,39 @@ def health(release_sha: str | None = None) -> None:
         state = load_release(release)
         if document.get("Config", {}).get("Image") != state.get("image"):
             raise DeployError("running image differs from release state")
-    if not local_health_ok():
+        if not release_health_ok(state):
+            raise DeployError("application health or release identity gate failed")
+    elif not local_health_ok():
         raise DeployError("application health gate failed")
     print("LLM_PROXY_HEALTH_PASS")
 
 
-def commit(release_sha: str) -> None:
+def release_health_ok(state: Mapping[str, Any]) -> bool:
+    if "activation_id" not in state:
+        return local_health_ok()
+    release = state.get("release_sha")
+    image = state.get("image")
+    if not isinstance(release, str) or not isinstance(image, str) or not image.startswith(f"{IMAGE_REPOSITORY}@"):
+        return False
+    digest = image.removeprefix(f"{IMAGE_REPOSITORY}@")
+    return (
+        RELEASE_RE.fullmatch(release) is not None
+        and DIGEST_RE.fullmatch(digest) is not None
+        and local_health_ok(release, digest)
+    )
+
+
+def commit(release_sha: str, activation_id: str | None = None) -> None:
     require_deploy_capability()
     release = validate_release(release_sha)
     with deploy_lock():
-        state = load_release(release)
+        if activation_id is None:
+            state = load_release(release)
+        else:
+            state = owned_pending_release(release, activation_id)
+            if state is None:
+                print(f"LLM_PROXY_COMMIT_NO_OWNED_ACTIVATION release_sha={release}")
+                return
         if state.get("status") not in {"deployed", "committed"}:
             raise DeployError("only a deployed release can be committed")
         health(release)
@@ -678,7 +757,7 @@ def watchdog(release_sha: str) -> None:
         state = load_release(release)
         decision = watchdog_decision(
             committed=state.get("committed") is True,
-            healthy=local_health_ok(),
+            healthy=release_health_ok(state),
             now=int(time.time()),
             deadline=int(state.get("deadline", 0)),
         )
@@ -697,6 +776,7 @@ def status(release_sha: str) -> None:
     public = {
         key: state.get(key)
         for key in (
+            "activation_id",
             "ci_run_id",
             "committed",
             "committed_at",
@@ -733,13 +813,13 @@ def main(argv: Sequence[str]) -> int:
             verify_bundle(*args)
         elif command_name == "preflight" and not args:
             preflight()
-        elif command_name == "deploy" and len(args) == 3:
+        elif command_name == "deploy" and len(args) == 4:
             deploy(*args)
         elif command_name == "health" and len(args) <= 1:
             health(*args)
-        elif command_name == "commit" and len(args) == 1:
+        elif command_name == "commit" and len(args) in {1, 2}:
             commit(*args)
-        elif command_name == "rollback" and len(args) == 1:
+        elif command_name == "rollback" and len(args) in {1, 2}:
             rollback(*args)
         elif command_name == "watchdog" and len(args) == 1:
             watchdog(*args)

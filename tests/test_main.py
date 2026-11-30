@@ -16,6 +16,7 @@ import respx
 from fastapi.testclient import TestClient
 from httpx import Response
 
+from app import main
 from app.auth import set_shared_secret
 from app.main import app, mc_client
 
@@ -82,6 +83,15 @@ def test_health_no_auth_required(client):
     body = r.json()
     assert body["status"] == "ok"
     assert "version" in body
+
+
+def test_health_reports_release_identity(client, monkeypatch):
+    monkeypatch.setattr(main, "RELEASE_SHA", "a" * 40)
+    monkeypatch.setattr(main, "IMAGE_DIGEST", "sha256:" + "b" * 64)
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json()["release_sha"] == "a" * 40
+    assert response.json()["image_digest"] == "sha256:" + "b" * 64
 
 
 def test_chat_missing_token_401(client):

@@ -4,7 +4,9 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -487,6 +489,7 @@ def test_production_cutover_routes_current_main_ci_and_manual_dispatch() -> None
     assert "github.event.workflow_run.event == 'push'" in text
     assert "github.event.workflow_run.head_repository.full_name == github.repository" in text
     assert "github.event.workflow_run.conclusion == 'success'" in text
+    assert "vars.LLM_PROXY_AUTO_DEPLOY_ENABLED == 'true'" in text
     assert "EVENT_RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}" in text
     assert "run-id: ${{ steps.resolve.outputs.ci_run_id }}" in text
     assert "IMAGE_DIGEST: ${{ needs.guard.outputs.image_digest }}" in text
@@ -502,11 +505,11 @@ def test_production_cutover_routes_current_main_ci_and_manual_dispatch() -> None
     assert "sudo -n /usr/local/sbin/arcanada-llm-proxy-deploy commit" in text
     assert "DEPLOY_CAPABILITY: ${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}" in text
     assert text.count("secrets.LLM_PROXY_DEPLOY_CAPABILITY") == 2
-    assert "printf '%s\\n' \"${DEPLOY_CAPABILITY}\" |" in text
+    assert "printf '%s\\n' \"$capability\" |" in text
     assert "secrets.LLM_PROXY_DEPLOY_CAPABILITY" not in text.split("  cutover:", 1)[0]
     for command in ("deploy", "commit", "rollback"):
         assert re.search(
-            rf'printf \'%s\\n\' "\$\{{DEPLOY_CAPABILITY\}}" \|\s+'
+            rf'printf \'%s\\n\' "\$capability" \|\s+'
             rf"sudo -n /usr/local/sbin/arcanada-llm-proxy-deploy (?:\\\s+)?{command}",
             text,
         )
@@ -536,8 +539,8 @@ def test_production_cutover_scopes_and_cleans_ghcr_login() -> None:
     login = cutover.split("      - name: Establish GHCR login for this run\n", 1)[1]
     login, remainder = login.split("      - name: Cut over exact digest\n", 1)
     assert "GHCR_ACTOR: ${{ github.actor }}" in login
-    assert "GHCR_TOKEN: ${{ github.token }}" in login
-    assert "printf '%s' \"${GHCR_TOKEN}\" |" in login
+    assert "GH_TOKEN: ${{ github.token }}" in login
+    assert "printf '%s' \"$api_token\" |" in login
     assert 'sudo -n "${GHCR_LOGIN}" login "${GHCR_ACTOR}"' in login
     assert login.index("deploy-provenance.sh current") < login.index('sudo -n "${GHCR_LOGIN}" login')
     assert "if: steps.authorization.outputs.superseded != 'true'" in remainder
@@ -554,6 +557,71 @@ RELEASE_FIXTURE = "a" * 40
 DIGEST_FIXTURE = "sha256:" + "b" * 64
 
 
+@pytest.mark.parametrize(("step", "cutover", "status", "calls"), [
+    ("Establish GHCR login for this run", "success", 0, ["curl", "jq", "login"]),
+    ("Cut over exact digest", "success", 0, ["curl", "jq", "deploy"]),
+    ("Commit green release or restore old container", "success", 0, ["health", "commit", "status"]),
+    ("Commit green release or restore old container", "failure", 1, ["rollback"]),
+])
+def test_workflow_children_receive_no_credentials(
+    tmp_path: pathlib.Path, step: str, cutover: str, status: int, calls: list[str],
+) -> None:
+    section = DEPLOY.read_text().split(f"      - name: {step}\n", 1)[1]
+    contents = section.split("        run: |\n", 1)[1]
+    lines = []
+    for line in contents.splitlines():
+        if line and not line.startswith("          "):
+            break
+        lines.append(line[10:])
+    guard = (
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        "fixtures = ('synthetic-api-header', 'synthetic-capability', 'unused-alias-value')\n"
+        "names = ('GH_TOKEN', 'GHCR_TOKEN', 'DEPLOY_CAPABILITY', 'LLM_PROXY_DEPLOY_CAPABILITY')\n"
+        "assert not any(name in os.environ for name in names)\n"
+        "assert not any(value in s for value in fixtures for s in (*sys.argv, *os.environ.values()))\n"
+        "tool = pathlib.Path(sys.argv[0]).name\n"
+        "args = sys.argv[1:]\n"
+        "with open(os.environ['TRACE'], 'a') as trace:\n"
+        "    trace.write((args[2] if tool == 'sudo' else tool) + '\\n')\n"
+        "if tool == 'jq':\n"
+        f"    os.execv({shutil.which('jq')!r}, [tool, *args])\n"
+        "if tool == 'env':\n"
+        "    raise AssertionError('do not launch env to remove exports')\n"
+        "if tool == 'curl':\n"
+        "    assert '--location' not in args and '--write-out' in args\n"
+        "    assert sys.stdin.read() == 'Authorization: Bearer synthetic-api-header\\n'\n"
+        "    print(json.dumps({'ref':'refs/heads/main','object':{'type':'commit','sha':'a'*40}}))\n"
+        "    print('200', end='')\n"
+        "elif args[2] == 'login':\n"
+        "    assert sys.stdin.read() == 'synthetic-api-header'\n"
+        "elif args[2] in {'deploy', 'commit', 'rollback'}:\n"
+        "    assert sys.stdin.read() == 'synthetic-capability\\n' and args[-1] == '345-2'\n"
+    )
+    for tool in ("curl", "jq", "env", "sudo"):
+        stub = tmp_path / tool
+        stub.write_text(guard)
+        stub.chmod(0o700)
+    trace_path = tmp_path / "trace"
+    result = subprocess.run(
+        ["/bin/bash", "-c", "\n".join(lines)],
+        cwd=ROOT, text=True, capture_output=True, timeout=10, check=False,
+        env={
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "TRACE": str(trace_path), "GITHUB_OUTPUT": str(tmp_path / "output"),
+            "GITHUB_API_URL": "https://api.example.invalid", "GITHUB_REPOSITORY": "Example/llm-proxy",
+            "GITHUB_EVENT_NAME": "workflow_run", "GITHUB_RUN_ID": "345", "GITHUB_RUN_ATTEMPT": "2",
+            "GH_TOKEN": "synthetic-api-header", "GHCR_TOKEN": "unused-alias-value",
+            "DEPLOY_CAPABILITY": "synthetic-capability", "LLM_PROXY_DEPLOY_CAPABILITY": "unused-alias-value",
+            "RELEASE_SHA": RELEASE_FIXTURE, "IMAGE_DIGEST": DIGEST_FIXTURE, "CI_RUN_ID": "123",
+            "GHCR_LOGIN": "/fixture/login", "GHCR_ACTOR": "fixture-actor",
+            "CUTOVER_RESULT": cutover, "GUARD_RESULT": "success",
+        },
+    )
+    assert result.returncode == status, result.stderr
+    assert trace_path.read_text().splitlines() == calls
+
+
 def run_deploy_provenance(
     tmp_path: pathlib.Path, *args: str, **overrides: str
 ) -> tuple[subprocess.CompletedProcess[str], str]:
@@ -562,6 +630,7 @@ def run_deploy_provenance(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
         "[[ ! -v GH_TOKEN && \"$*\" != *fixture-api-value* && \"$*\" == *'--header @-'* ]]\n"
+        "[[ \"$*\" != *--location* && \"$*\" == *--write-out* ]]\n"
         "[[ \"$(cat)\" == 'Authorization: Bearer fixture-api-value' ]]\n"
         "case \"${!#}\" in\n"
         "  */git/ref/heads/main) [[ \"$MOCK_TIP\" != error ]]; printf '%s' \"$MOCK_TIP\" ;;\n"
@@ -569,6 +638,7 @@ def run_deploy_provenance(
         "  */actions/runs/123/attempts/2/jobs\\?per_page=100) printf '%s' \"$MOCK_JOBS\" ;;\n"
         "  *) exit 90 ;;\n"
         "esac\n"
+        "printf '\\n%s' \"$MOCK_HTTP_STATUS\"\n"
     )
     api.chmod(0o700)
     output_file = tmp_path / "workflow-output"
@@ -608,11 +678,12 @@ def run_deploy_provenance(
             "path": ".github/workflows/ci.yml",
         }),
         "MOCK_JOBS": json.dumps({"total_count": len(jobs), "jobs": jobs}),
+        "MOCK_HTTP_STATUS": "200",
         **overrides,
     }
     result = subprocess.run(
         ["bash", str(ROOT / "scripts/ci/deploy-provenance.sh"), *args],
-        env=env, capture_output=True, text=True, timeout=10, check=False,
+        env=env, input="fixture-api-value\n", capture_output=True, text=True, timeout=10, check=False,
     )
     return result, output_file.read_text()
 
@@ -628,6 +699,10 @@ def test_deploy_resolves_exact_successful_attempt(tmp_path: pathlib.Path, event:
     ("EVENT_CI_RUN_ATTEMPT", "1"),
     ("MOCK_RUN", '{"event":"pull_request"}'),
     ("MOCK_JOBS", '{"total_count":1,"jobs":[{"name":"publish-image","status":"completed","conclusion":"success"}]}'),
+    ("MOCK_JOBS", '{"total_count":2,"jobs":{'
+        '"first":{"name":"publish-image","status":"completed","conclusion":"success"},'
+        '"second":{"name":"verify-published-image","status":"completed","conclusion":"success"}}}'),
+    ("MOCK_JOBS", '{"total_count":"0","jobs":[]}'),
 ])
 def test_deploy_refuses_mismatched_or_unverified_ci(
     tmp_path: pathlib.Path, option: str, value: str
@@ -652,6 +727,16 @@ def test_deploy_supersession_and_api_failure_are_distinct(tmp_path: pathlib.Path
     assert manual.returncode == 1
     for response in ("error", '{"ref":"refs/heads/main"}', "{}\n{}"):
         failure, _ = run_deploy_provenance(tmp_path, "current", RELEASE_FIXTURE, MOCK_TIP=response)
+        assert (failure.returncode, failure.stdout) == (1, "")
+    for suffix in ("\n", " ", "\t"):
+        bad_tip = json.dumps({
+            "ref": "refs/heads/main",
+            "object": {"type": "commit", "sha": RELEASE_FIXTURE + suffix},
+        })
+        failure, _ = run_deploy_provenance(tmp_path, "current", RELEASE_FIXTURE, MOCK_TIP=bad_tip)
+        assert (failure.returncode, failure.stdout) == (1, "")
+    for status in ("201", "302", "404"):
+        failure, _ = run_deploy_provenance(tmp_path, "current", RELEASE_FIXTURE, MOCK_HTTP_STATUS=status)
         assert (failure.returncode, failure.stdout) == (1, "")
 
 
@@ -1597,10 +1682,10 @@ def test_sudo_policy_probe_distinguishes_no_grant_from_probe_errors() -> None:
     allowed_grant = (
         "    (root) NOSETENV: NOPASSWD: /usr/local/sbin/arcanada-llm-proxy-deploy "
         "verify-bundle *, /usr/local/sbin/arcanada-llm-proxy-deploy preflight, "
-        "/usr/local/sbin/arcanada-llm-proxy-deploy deploy *, "
+        "/usr/local/sbin/arcanada-llm-proxy-deploy deploy * * * *, "
         "/usr/local/sbin/arcanada-llm-proxy-deploy health *, "
-        "/usr/local/sbin/arcanada-llm-proxy-deploy commit *, "
-        "/usr/local/sbin/arcanada-llm-proxy-deploy rollback *, "
+        "/usr/local/sbin/arcanada-llm-proxy-deploy commit * *, "
+        "/usr/local/sbin/arcanada-llm-proxy-deploy rollback * *, "
         "/usr/local/sbin/arcanada-llm-proxy-deploy status *"
     )
     allowed = "\n".join(

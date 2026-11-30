@@ -8,9 +8,12 @@ response.x_arcanada extension.
 """
 
 import logging
+import os
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
@@ -38,6 +41,19 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("proxy")
 
 VERSION = "0.1.0"
+
+
+def _read_release_sha() -> str | None:
+    try:
+        value = Path(__file__).with_name("source-revision").read_text(encoding="ascii").removesuffix("\n")
+    except (OSError, UnicodeError):
+        return None
+    return value if re.fullmatch(r"[0-9a-f]{40}", value) else None
+
+
+RELEASE_SHA = _read_release_sha()
+_digest = os.environ.get("LLM_PROXY_IMAGE_DIGEST", "")
+IMAGE_DIGEST = _digest if re.fullmatch(r"sha256:[0-9a-f]{64}", _digest) else None
 
 mc_client = MCClient()
 
@@ -84,7 +100,7 @@ async def restrict_v1_networks(request: Request, call_next):
 
 @app.get("/health")
 async def health() -> dict:
-    return {"status": "ok", "version": VERSION}
+    return {"status": "ok", "version": VERSION, "release_sha": RELEASE_SHA, "image_digest": IMAGE_DIGEST}
 
 
 @app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
