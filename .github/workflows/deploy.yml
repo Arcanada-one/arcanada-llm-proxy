@@ -59,14 +59,13 @@ jobs:
           EVENT_CI_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           MANUAL_RELEASE_SHA: ${{ inputs.release_sha }}
           MANUAL_CI_RUN_ID: ${{ inputs.ci_run_id }}
+          LP_STEP_API_TOKEN: ${{ github.token }}
         run: |
           set +a +x
+          unset GH_TOKEN GHCR_TOKEN DEPLOY_CAPABILITY LLM_PROXY_DEPLOY_CAPABILITY api_token capability
+          api_token=${LP_STEP_API_TOKEN-}
+          unset LP_STEP_API_TOKEN LP_STEP_CAPABILITY
           set -euo pipefail
-          unset GH_TOKEN GHCR_TOKEN DEPLOY_CAPABILITY LLM_PROXY_DEPLOY_CAPABILITY api_token
-          chmod 600 -- "$0"
-          IFS= read -r api_token <<'GITHUB_JOB_TOKEN'
-          ${{ github.token }}
-          GITHUB_JOB_TOKEN
           printf '%s\n' "$api_token" | bash scripts/ci/deploy-provenance.sh resolve
       - name: Download CI-bound publication identity
         if: steps.resolve.outputs.superseded != 'true'
@@ -134,14 +133,13 @@ jobs:
         env:
           GHCR_ACTOR: ${{ github.actor }}
           RELEASE_SHA: ${{ needs.guard.outputs.release_sha }}
+          LP_STEP_API_TOKEN: ${{ github.token }}
         run: |
           set +a +x
+          unset GH_TOKEN GHCR_TOKEN DEPLOY_CAPABILITY LLM_PROXY_DEPLOY_CAPABILITY api_token capability
+          api_token=${LP_STEP_API_TOKEN-}
+          unset LP_STEP_API_TOKEN LP_STEP_CAPABILITY
           set -euo pipefail
-          unset GH_TOKEN GHCR_TOKEN DEPLOY_CAPABILITY LLM_PROXY_DEPLOY_CAPABILITY api_token
-          chmod 600 -- "$0"
-          IFS= read -r api_token <<'GITHUB_JOB_TOKEN'
-          ${{ github.token }}
-          GITHUB_JOB_TOKEN
           current="$(printf '%s\n' "$api_token" | bash scripts/ci/deploy-provenance.sh current "${RELEASE_SHA}")"
           if [[ "$current" == false ]]; then
             echo 'superseded=true' >>"$GITHUB_OUTPUT"
@@ -159,22 +157,20 @@ jobs:
           CI_RUN_ID: ${{ needs.guard.outputs.ci_run_id }}
           IMAGE_DIGEST: ${{ needs.guard.outputs.image_digest }}
           RELEASE_SHA: ${{ needs.guard.outputs.release_sha }}
+          LP_STEP_API_TOKEN: ${{ github.token }}
+          LP_STEP_CAPABILITY: ${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}
         run: |
           set +a +x
-          set -euo pipefail
           unset GH_TOKEN GHCR_TOKEN DEPLOY_CAPABILITY LLM_PROXY_DEPLOY_CAPABILITY api_token capability
-          chmod 600 -- "$0"
-          IFS= read -r api_token <<'GITHUB_JOB_TOKEN'
-          ${{ github.token }}
-          GITHUB_JOB_TOKEN
+          api_token=${LP_STEP_API_TOKEN-}
+          capability=${LP_STEP_CAPABILITY-}
+          unset LP_STEP_API_TOKEN LP_STEP_CAPABILITY
+          set -euo pipefail
           current="$(printf '%s\n' "$api_token" | bash scripts/ci/deploy-provenance.sh current "${RELEASE_SHA}")"
           if [[ "$current" == false ]]; then
             echo 'Skipping superseded automatic release before broker activation'
             exit 0
           fi
-          IFS= read -r capability <<'PRODUCTION_BROKER_CAPABILITY'
-          ${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}
-          PRODUCTION_BROKER_CAPABILITY
           [[ "$capability" =~ ^[0-9a-f]{64}$ ]]
           echo 'activation_attempted=true' >>"$GITHUB_OUTPUT"
           printf '%s\n' "$capability" |
@@ -205,19 +201,18 @@ jobs:
           CUTOVER_RESULT: ${{ needs.cutover.result }}
           GUARD_RESULT: ${{ needs.guard.result }}
           RELEASE_SHA: ${{ needs.guard.outputs.release_sha }}
+          LP_STEP_CAPABILITY: ${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}
         run: |
           set +a +x
+          unset GH_TOKEN GHCR_TOKEN DEPLOY_CAPABILITY LLM_PROXY_DEPLOY_CAPABILITY api_token capability
+          capability=${LP_STEP_CAPABILITY-}
+          unset LP_STEP_API_TOKEN LP_STEP_CAPABILITY
           set -euo pipefail
-          unset GH_TOKEN GHCR_TOKEN DEPLOY_CAPABILITY LLM_PROXY_DEPLOY_CAPABILITY capability
-          chmod 600 -- "$0"
           activation_id="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           if [ "${GUARD_RESULT}" != success ]; then
             printf 'CI provenance guard failed; no production action was authorized\n' >&2
             exit 1
           fi
-          IFS= read -r capability <<'PRODUCTION_BROKER_CAPABILITY'
-          ${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}
-          PRODUCTION_BROKER_CAPABILITY
           [[ "$capability" =~ ^[0-9a-f]{64}$ ]]
           if [ "${CUTOVER_RESULT}" != success ]; then
             printf '%s\n' "$capability" |

@@ -153,10 +153,11 @@ the main tip. The Dockerless production job can call only the installed broker; 
 does not read the Docker socket, the production environment file, or the
 mutable deploy tree. The protected production jobs pipe the capability over
 stdin for `deploy`, `commit`, and `rollback`. Credential-bearing Bash steps
-use GitHub's rendered temporary scripts, disable shell tracing, restrict the
-script to mode 0600 at entry, and read credentials into unexported variables
-for stdin transport. Checkout and artifact download use their standard action
-inputs. Read-only `verify-bundle`, `preflight`, `health`, and
+receive credentials only in the individual step environment mappings. Bash
+disables tracing and auto-export, copies the values to unexported variables
+and unsets the incoming environment names before starting any child process.
+The step sends credentials downstream on stdin. Checkout and artifact download
+use their standard pinned action inputs. Read-only `verify-bundle`, `preflight`, `health`, and
 `status` calls do not consume it.
 
 ## Cutover and health gate

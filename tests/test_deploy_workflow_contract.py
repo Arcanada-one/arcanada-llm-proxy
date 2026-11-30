@@ -539,7 +539,7 @@ def test_production_cutover_scopes_and_cleans_ghcr_login() -> None:
     login = cutover.split("      - name: Establish GHCR login for this run\n", 1)[1]
     login, remainder = login.split("      - name: Cut over exact digest\n", 1)
     assert "GHCR_ACTOR: ${{ github.actor }}" in login
-    assert "IFS= read -r api_token <<'GITHUB_JOB_TOKEN'" in login
+    assert "api_token=${LP_STEP_API_TOKEN-}" in login
     assert "printf '%s' \"$api_token\" |" in login
     assert 'sudo -n "${GHCR_LOGIN}" login "${GHCR_ACTOR}"' in login
     assert login.index("deploy-provenance.sh current") < login.index('sudo -n "${GHCR_LOGIN}" login')
@@ -557,33 +557,46 @@ RELEASE_FIXTURE = "a" * 40
 DIGEST_FIXTURE = "sha256:" + "b" * 64
 
 
+STEP_CREDENTIALS = {
+    "Require exact successful main CI run": {"LP_STEP_API_TOKEN": "${{ github.token }}"},
+    "Establish GHCR login for this run": {"LP_STEP_API_TOKEN": "${{ github.token }}"},
+    "Cut over exact digest": {
+        "LP_STEP_API_TOKEN": "${{ github.token }}",
+        "LP_STEP_CAPABILITY": "${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}",
+    },
+    "Commit green release or restore old container": {
+        "LP_STEP_CAPABILITY": "${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}",
+    },
+}
+CREDENTIAL_EXPRESSION = re.compile(r"github\s*\.\s*token|\bsecrets\b", re.IGNORECASE)
+
+
 @pytest.mark.parametrize("workflow_file", [CI, DEPLOY])
-def test_workflow_does_not_export_credentials_to_steps(workflow_file: pathlib.Path) -> None:
+def test_workflow_uses_credentials_only_at_owned_step_boundary(workflow_file: pathlib.Path) -> None:
     workflow = yaml.safe_load(workflow_file.read_text())
     jobs = list(workflow["jobs"].values())
     steps = [step for job in jobs for step in job.get("steps", [])]
-    for section in [workflow, *jobs, *steps]:
-        for key, value in section.get("env", {}).items():
-            assert key not in {"GH_TOKEN", "GHCR_TOKEN", "GITHUB_TOKEN", "DEPLOY_CAPABILITY", "LLM_PROXY_DEPLOY_CAPABILITY"}
-            assert not re.search(r"github\s*\.\s*token|\bsecrets\b", str(value), re.IGNORECASE)
-
+    for section in [workflow, *jobs]:
+        assert not any(CREDENTIAL_EXPRESSION.search(str(value)) for value in section.get("env", {}).values())
+    observed = {}
     for step in steps:
-        body = step.get("run", "")
-        for marker, variable, expression in (
-            ("GITHUB_JOB_TOKEN", "api_token", "${{ github.token }}"),
-            ("PRODUCTION_BROKER_CAPABILITY", "capability", "${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}"),
-        ):
-            if expression in body:
-                assert step["shell"] == "bash"
-                assert f"IFS= read -r {variable} <<'{marker}'\n{expression}\n{marker}\n" in body
-                assert body.index("set +a +x") < body.index(expression)
-                assert body.index('chmod 600 -- "$0"') < body.index(expression)
+        credentials = {
+            key: value for key, value in step.get("env", {}).items()
+            if key.startswith("LP_STEP_") or CREDENTIAL_EXPRESSION.search(str(value))
+        }
+        if credentials:
+            observed[step["name"]] = credentials
+        if workflow_file == DEPLOY:
+            assert "${{" not in step.get("run", "")
+        else:
+            assert not CREDENTIAL_EXPRESSION.search(step.get("run", ""))
+    assert observed == (STEP_CREDENTIALS if workflow_file == DEPLOY else {})
 
 
 @pytest.mark.parametrize(("step", "cutover", "reject_commit", "status", "calls"), [
-    ("Require exact successful main CI run", "success", False, 0, ["curl", "jq"] * 3),
-    ("Establish GHCR login for this run", "success", False, 0, ["curl", "jq", "login"]),
-    ("Cut over exact digest", "success", False, 0, ["curl", "jq", "deploy"]),
+    ("Require exact successful main CI run", "success", False, 0, ["bash", *(["curl", "jq"] * 3)]),
+    ("Establish GHCR login for this run", "success", False, 0, ["bash", "curl", "jq", "login"]),
+    ("Cut over exact digest", "success", False, 0, ["bash", "curl", "jq", "deploy"]),
     ("Commit green release or restore old container", "success", False, 0, ["health", "commit", "status"]),
     ("Commit green release or restore old container", "failure", False, 1, ["rollback"]),
     ("Commit green release or restore old container", "success", True, 1, ["health", "commit", "rollback"]),
@@ -595,24 +608,28 @@ def test_workflow_children_receive_no_credentials(
     body = next(candidate["run"] for job in workflow["jobs"].values()
                 for candidate in job["steps"] if candidate.get("name") == step)
     capability = "c" * 64
+    fixtures = {"LP_STEP_API_TOKEN": "synthetic-api-header", "LP_STEP_CAPABILITY": capability}
+    step_env = {name: fixtures[name] for name in STEP_CREDENTIALS[step]}
     script = tmp_path / "workflow-step.sh"
-    script.write_text(body.replace("${{ github.token }}", "synthetic-api-header")
-                      .replace("${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}", capability))
+    script.write_text(body)
     script.chmod(0o644)
+    assert all(value not in script.read_text() for value in fixtures.values())
     trace_path = tmp_path / "trace"
+    real_tools = {name: shutil.which(name) for name in ("bash", "jq")}
     guard = (
         f"#!{sys.executable}\n"
         "import json, os, pathlib, sys\n"
         f"fixtures = ('synthetic-api-header', {capability!r})\n"
-        "names = ('GH_TOKEN', 'GHCR_TOKEN', 'DEPLOY_CAPABILITY', 'LLM_PROXY_DEPLOY_CAPABILITY')\n"
+        "names = ('GH_TOKEN', 'GHCR_TOKEN', 'DEPLOY_CAPABILITY', 'LLM_PROXY_DEPLOY_CAPABILITY', "
+        "'LP_STEP_API_TOKEN', 'LP_STEP_CAPABILITY', 'api_token', 'capability')\n"
         "assert not any(name in os.environ for name in names)\n"
         "assert not any(value in s for value in fixtures for s in (*sys.argv, *os.environ.values()))\n"
         "tool = pathlib.Path(sys.argv[0]).name\n"
         "args = sys.argv[1:]\n"
         f"with open({str(trace_path)!r}, 'a') as trace:\n"
         "    trace.write((args[2] if tool == 'sudo' else tool) + '\\n')\n"
-        "if tool == 'jq':\n"
-        f"    os.execv({shutil.which('jq')!r}, [tool, *args])\n"
+        "if tool in {'bash', 'jq'}:\n"
+        f"    os.execv({real_tools!r}[tool], [tool, *args])\n"
         "if tool == 'env':\n"
         "    raise AssertionError('do not launch env to remove exports')\n"
         "if tool == 'curl':\n"
@@ -636,7 +653,7 @@ def test_workflow_children_receive_no_credentials(
         f"    if args[2] == 'commit' and {reject_commit!r}:\n"
         "        sys.exit(1)\n"
     )
-    for tool in ("curl", "jq", "env", "sudo"):
+    for tool in ("bash", "curl", "jq", "env", "sudo"):
         stub = tmp_path / tool
         stub.write_text(guard)
         stub.chmod(0o700)
@@ -648,6 +665,9 @@ def test_workflow_children_receive_no_credentials(
         cwd=ROOT, text=True, capture_output=True, timeout=10, check=False,
         env={
             **loader_environment,
+            **step_env,
+            "api_token": "fixture-local-env",
+            "capability": "fixture-local-env",
             "PATH": f"{tmp_path}:{os.environ['PATH']}",
             "GITHUB_OUTPUT": str(tmp_path / "output"),
             "GITHUB_API_URL": "https://api.example.invalid", "GITHUB_REPOSITORY": "Example/llm-proxy",
@@ -659,7 +679,7 @@ def test_workflow_children_receive_no_credentials(
         },
     )
     assert result.returncode == status, result.stderr
-    assert script.stat().st_mode & 0o777 == 0o600
+    assert script.stat().st_mode & 0o777 == 0o644
     assert trace_path.read_text().splitlines() == calls
 
 
