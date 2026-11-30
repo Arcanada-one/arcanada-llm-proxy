@@ -4,9 +4,3 @@ self-hosted-runner:
     - ci-general
     - arcana-devs
     - docker
-
-paths:
-  .github/workflows/deploy.yml:
-    ignore:
-      # GitHub supports queue: max. actionlint 1.7.8 predates it.
-      - '^unexpected key "queue" for "concurrency" section\.'

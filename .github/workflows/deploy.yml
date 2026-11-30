@@ -26,7 +26,6 @@ permissions:
 
 concurrency:
   group: deploy-arcanada-llm-proxy-production
-  queue: max
   cancel-in-progress: false
 
 jobs:
@@ -53,18 +52,21 @@ jobs:
           persist-credentials: false
       - name: Require exact successful main CI run
         id: resolve
+        shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
           EVENT_RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
           EVENT_CI_RUN_ID: ${{ github.event.workflow_run.id }}
           EVENT_CI_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           MANUAL_RELEASE_SHA: ${{ inputs.release_sha }}
           MANUAL_CI_RUN_ID: ${{ inputs.ci_run_id }}
         run: |
+          set +a +x
           set -euo pipefail
-          unset api_token
-          api_token="${GH_TOKEN}"
-          unset GH_TOKEN GHCR_TOKEN DEPLOY_CAPABILITY LLM_PROXY_DEPLOY_CAPABILITY
+          unset GH_TOKEN GHCR_TOKEN DEPLOY_CAPABILITY LLM_PROXY_DEPLOY_CAPABILITY api_token
+          chmod 600 -- "$0"
+          IFS= read -r api_token <<'GITHUB_JOB_TOKEN'
+          ${{ github.token }}
+          GITHUB_JOB_TOKEN
           printf '%s\n' "$api_token" | bash scripts/ci/deploy-provenance.sh resolve
       - name: Download CI-bound publication identity
         if: steps.resolve.outputs.superseded != 'true'
@@ -128,15 +130,18 @@ jobs:
           sudo -n /usr/local/sbin/arcanada-llm-proxy-deploy preflight
       - name: Establish GHCR login for this run
         id: authorization
+        shell: bash
         env:
           GHCR_ACTOR: ${{ github.actor }}
-          GH_TOKEN: ${{ github.token }}
           RELEASE_SHA: ${{ needs.guard.outputs.release_sha }}
         run: |
+          set +a +x
           set -euo pipefail
-          unset api_token
-          api_token="${GH_TOKEN}"
-          unset GH_TOKEN GHCR_TOKEN DEPLOY_CAPABILITY LLM_PROXY_DEPLOY_CAPABILITY
+          unset GH_TOKEN GHCR_TOKEN DEPLOY_CAPABILITY LLM_PROXY_DEPLOY_CAPABILITY api_token
+          chmod 600 -- "$0"
+          IFS= read -r api_token <<'GITHUB_JOB_TOKEN'
+          ${{ github.token }}
+          GITHUB_JOB_TOKEN
           current="$(printf '%s\n' "$api_token" | bash scripts/ci/deploy-provenance.sh current "${RELEASE_SHA}")"
           if [[ "$current" == false ]]; then
             echo 'superseded=true' >>"$GITHUB_OUTPUT"
@@ -149,23 +154,28 @@ jobs:
       - name: Cut over exact digest
         id: activation
         if: steps.authorization.outputs.superseded != 'true'
+        shell: bash
         env:
           CI_RUN_ID: ${{ needs.guard.outputs.ci_run_id }}
-          DEPLOY_CAPABILITY: ${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}
-          GH_TOKEN: ${{ github.token }}
           IMAGE_DIGEST: ${{ needs.guard.outputs.image_digest }}
           RELEASE_SHA: ${{ needs.guard.outputs.release_sha }}
         run: |
+          set +a +x
           set -euo pipefail
-          unset api_token capability
-          api_token="${GH_TOKEN}"
-          capability="${DEPLOY_CAPABILITY}"
-          unset GH_TOKEN GHCR_TOKEN DEPLOY_CAPABILITY LLM_PROXY_DEPLOY_CAPABILITY
+          unset GH_TOKEN GHCR_TOKEN DEPLOY_CAPABILITY LLM_PROXY_DEPLOY_CAPABILITY api_token capability
+          chmod 600 -- "$0"
+          IFS= read -r api_token <<'GITHUB_JOB_TOKEN'
+          ${{ github.token }}
+          GITHUB_JOB_TOKEN
           current="$(printf '%s\n' "$api_token" | bash scripts/ci/deploy-provenance.sh current "${RELEASE_SHA}")"
           if [[ "$current" == false ]]; then
             echo 'Skipping superseded automatic release before broker activation'
             exit 0
           fi
+          IFS= read -r capability <<'PRODUCTION_BROKER_CAPABILITY'
+          ${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}
+          PRODUCTION_BROKER_CAPABILITY
+          [[ "$capability" =~ ^[0-9a-f]{64}$ ]]
           echo 'activation_attempted=true' >>"$GITHUB_OUTPUT"
           printf '%s\n' "$capability" |
             sudo -n /usr/local/sbin/arcanada-llm-proxy-deploy deploy \
@@ -190,21 +200,25 @@ jobs:
       - name: Runner broker preflight (A2-457)
         run: scripts/ci/runner-broker-preflight.sh
       - name: Commit green release or restore old container
+        shell: bash
         env:
           CUTOVER_RESULT: ${{ needs.cutover.result }}
-          DEPLOY_CAPABILITY: ${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}
           GUARD_RESULT: ${{ needs.guard.result }}
           RELEASE_SHA: ${{ needs.guard.outputs.release_sha }}
         run: |
+          set +a +x
           set -euo pipefail
-          unset capability
-          capability="${DEPLOY_CAPABILITY}"
-          unset GH_TOKEN GHCR_TOKEN DEPLOY_CAPABILITY LLM_PROXY_DEPLOY_CAPABILITY
+          unset GH_TOKEN GHCR_TOKEN DEPLOY_CAPABILITY LLM_PROXY_DEPLOY_CAPABILITY capability
+          chmod 600 -- "$0"
           activation_id="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           if [ "${GUARD_RESULT}" != success ]; then
             printf 'CI provenance guard failed; no production action was authorized\n' >&2
             exit 1
           fi
+          IFS= read -r capability <<'PRODUCTION_BROKER_CAPABILITY'
+          ${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}
+          PRODUCTION_BROKER_CAPABILITY
+          [[ "$capability" =~ ^[0-9a-f]{64}$ ]]
           if [ "${CUTOVER_RESULT}" != success ]; then
             printf '%s\n' "$capability" |
               sudo -n /usr/local/sbin/arcanada-llm-proxy-deploy rollback "${RELEASE_SHA}" "$activation_id"

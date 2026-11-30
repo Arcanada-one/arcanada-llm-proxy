@@ -67,7 +67,7 @@ resolve_run() {
   attempt="$(jq -ers --arg release "$release" --arg repo "$GITHUB_REPOSITORY" \
     --arg id "$run_id" --arg attempt "$attempt" '
     select(length == 1) | .[0] |
-    select((.id | tostring) == $id and .head_sha == $release and
+    select((.id | numbers | tostring) == $id and .head_sha == $release and
       .head_repository.full_name == $repo and .head_branch == "main" and
       .event == "push" and .status == "completed" and .conclusion == "success" and
       .path == ".github/workflows/ci.yml") |

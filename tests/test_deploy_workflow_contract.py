@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 import pytest
+import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CI = ROOT / ".github" / "workflows" / "ci.yml"
@@ -493,7 +494,7 @@ def test_production_cutover_routes_current_main_ci_and_manual_dispatch() -> None
     assert "EVENT_RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}" in text
     assert "run-id: ${{ steps.resolve.outputs.ci_run_id }}" in text
     assert "IMAGE_DIGEST: ${{ needs.guard.outputs.image_digest }}" in text
-    assert "queue: max" in text
+    assert "cancel-in-progress: false" in text
     assert "if: always() && needs.cutover.outputs.activation_attempted == 'true'" in text
     assert "environment: production" in text
     assert "runs-on: [self-hosted, linux, arcana-prod-ci]" in text
@@ -503,7 +504,6 @@ def test_production_cutover_routes_current_main_ci_and_manual_dispatch() -> None
     assert "await-authorization" not in text
     assert "sudo -n /usr/local/sbin/arcanada-llm-proxy-deploy deploy" in text
     assert "sudo -n /usr/local/sbin/arcanada-llm-proxy-deploy commit" in text
-    assert "DEPLOY_CAPABILITY: ${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}" in text
     assert text.count("secrets.LLM_PROXY_DEPLOY_CAPABILITY") == 2
     assert "printf '%s\\n' \"$capability\" |" in text
     assert "secrets.LLM_PROXY_DEPLOY_CAPABILITY" not in text.split("  cutover:", 1)[0]
@@ -539,7 +539,7 @@ def test_production_cutover_scopes_and_cleans_ghcr_login() -> None:
     login = cutover.split("      - name: Establish GHCR login for this run\n", 1)[1]
     login, remainder = login.split("      - name: Cut over exact digest\n", 1)
     assert "GHCR_ACTOR: ${{ github.actor }}" in login
-    assert "GH_TOKEN: ${{ github.token }}" in login
+    assert "IFS= read -r api_token <<'GITHUB_JOB_TOKEN'" in login
     assert "printf '%s' \"$api_token\" |" in login
     assert 'sudo -n "${GHCR_LOGIN}" login "${GHCR_ACTOR}"' in login
     assert login.index("deploy-provenance.sh current") < login.index('sudo -n "${GHCR_LOGIN}" login')
@@ -557,7 +557,31 @@ RELEASE_FIXTURE = "a" * 40
 DIGEST_FIXTURE = "sha256:" + "b" * 64
 
 
+@pytest.mark.parametrize("workflow_file", [CI, DEPLOY])
+def test_workflow_does_not_export_credentials_to_steps(workflow_file: pathlib.Path) -> None:
+    workflow = yaml.safe_load(workflow_file.read_text())
+    jobs = list(workflow["jobs"].values())
+    steps = [step for job in jobs for step in job.get("steps", [])]
+    for section in [workflow, *jobs, *steps]:
+        for key, value in section.get("env", {}).items():
+            assert key not in {"GH_TOKEN", "GHCR_TOKEN", "GITHUB_TOKEN", "DEPLOY_CAPABILITY", "LLM_PROXY_DEPLOY_CAPABILITY"}
+            assert not re.search(r"github\s*\.\s*token|\bsecrets\b", str(value), re.IGNORECASE)
+
+    for step in steps:
+        body = step.get("run", "")
+        for marker, variable, expression in (
+            ("GITHUB_JOB_TOKEN", "api_token", "${{ github.token }}"),
+            ("PRODUCTION_BROKER_CAPABILITY", "capability", "${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}"),
+        ):
+            if expression in body:
+                assert step["shell"] == "bash"
+                assert f"IFS= read -r {variable} <<'{marker}'\n{expression}\n{marker}\n" in body
+                assert body.index("set +a +x") < body.index(expression)
+                assert body.index('chmod 600 -- "$0"') < body.index(expression)
+
+
 @pytest.mark.parametrize(("step", "cutover", "reject_commit", "status", "calls"), [
+    ("Require exact successful main CI run", "success", False, 0, ["curl", "jq"] * 3),
     ("Establish GHCR login for this run", "success", False, 0, ["curl", "jq", "login"]),
     ("Cut over exact digest", "success", False, 0, ["curl", "jq", "deploy"]),
     ("Commit green release or restore old container", "success", False, 0, ["health", "commit", "status"]),
@@ -567,23 +591,25 @@ DIGEST_FIXTURE = "sha256:" + "b" * 64
 def test_workflow_children_receive_no_credentials(
     tmp_path: pathlib.Path, step: str, cutover: str, reject_commit: bool, status: int, calls: list[str],
 ) -> None:
-    section = DEPLOY.read_text().split(f"      - name: {step}\n", 1)[1]
-    contents = section.split("        run: |\n", 1)[1]
-    lines = []
-    for line in contents.splitlines():
-        if line and not line.startswith("          "):
-            break
-        lines.append(line[10:])
+    workflow = yaml.safe_load(DEPLOY.read_text())
+    body = next(candidate["run"] for job in workflow["jobs"].values()
+                for candidate in job["steps"] if candidate.get("name") == step)
+    capability = "c" * 64
+    script = tmp_path / "workflow-step.sh"
+    script.write_text(body.replace("${{ github.token }}", "synthetic-api-header")
+                      .replace("${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}", capability))
+    script.chmod(0o644)
+    trace_path = tmp_path / "trace"
     guard = (
         f"#!{sys.executable}\n"
         "import json, os, pathlib, sys\n"
-        "fixtures = ('synthetic-api-header', 'synthetic-capability', 'unused-alias-value')\n"
+        f"fixtures = ('synthetic-api-header', {capability!r})\n"
         "names = ('GH_TOKEN', 'GHCR_TOKEN', 'DEPLOY_CAPABILITY', 'LLM_PROXY_DEPLOY_CAPABILITY')\n"
         "assert not any(name in os.environ for name in names)\n"
         "assert not any(value in s for value in fixtures for s in (*sys.argv, *os.environ.values()))\n"
         "tool = pathlib.Path(sys.argv[0]).name\n"
         "args = sys.argv[1:]\n"
-        "with open(os.environ['TRACE'], 'a') as trace:\n"
+        f"with open({str(trace_path)!r}, 'a') as trace:\n"
         "    trace.write((args[2] if tool == 'sudo' else tool) + '\\n')\n"
         "if tool == 'jq':\n"
         f"    os.execv({shutil.which('jq')!r}, [tool, *args])\n"
@@ -592,46 +618,53 @@ def test_workflow_children_receive_no_credentials(
         "if tool == 'curl':\n"
         "    assert '--location' not in args and '--write-out' in args\n"
         "    assert sys.stdin.read() == 'Authorization: Bearer synthetic-api-header\\n'\n"
-        "    print(json.dumps({'ref':'refs/heads/main','object':{'type':'commit','sha':'a'*40}}))\n"
+        "    if '/git/ref/heads/main' in args[-1]:\n"
+        "        print(json.dumps({'ref':'refs/heads/main','object':{'type':'commit','sha':'a'*40}}))\n"
+        "    elif args[-1].endswith('/actions/runs/123'):\n"
+        "        print(json.dumps({'id':123,'head_sha':'a'*40,'head_branch':'main','event':'push',\n"
+        "            'head_repository':{'full_name':'Example/llm-proxy'},'status':'completed',\n"
+        "            'conclusion':'success','run_attempt':2,'path':'.github/workflows/ci.yml'}))\n"
+        "    else:\n"
+        "        assert args[-1].endswith('/actions/runs/123/attempts/2/jobs?per_page=100')\n"
+        "        print(json.dumps({'total_count':2,'jobs':[{'name':name,'status':'completed','conclusion':'success'}\n"
+        "            for name in ('publish-image','verify-published-image')]}))\n"
         "    print('200', end='')\n"
         "elif args[2] == 'login':\n"
         "    assert sys.stdin.read() == 'synthetic-api-header'\n"
         "elif args[2] in {'deploy', 'commit', 'rollback'}:\n"
-        "    assert sys.stdin.read() == 'synthetic-capability\\n' and args[-1] == '345-2'\n"
-        "    if args[2] == 'commit' and os.environ['REJECT_COMMIT'] == 'true':\n"
+        f"    assert sys.stdin.read() == {capability + chr(10)!r} and args[-1] == '345-2'\n"
+        f"    if args[2] == 'commit' and {reject_commit!r}:\n"
         "        sys.exit(1)\n"
     )
     for tool in ("curl", "jq", "env", "sudo"):
         stub = tmp_path / tool
         stub.write_text(guard)
         stub.chmod(0o700)
-    trace_path = tmp_path / "trace"
     # setup-python's cached interpreter may need this to resolve libpython.
     loader_path = os.environ.get("LD_LIBRARY_PATH")
     loader_environment = {} if loader_path is None else {"LD_LIBRARY_PATH": loader_path}
     result = subprocess.run(
-        ["/bin/bash", "-c", "\n".join(lines)],
+        ["/bin/bash", str(script)],
         cwd=ROOT, text=True, capture_output=True, timeout=10, check=False,
         env={
             **loader_environment,
             "PATH": f"{tmp_path}:{os.environ['PATH']}",
-            "TRACE": str(trace_path), "GITHUB_OUTPUT": str(tmp_path / "output"),
+            "GITHUB_OUTPUT": str(tmp_path / "output"),
             "GITHUB_API_URL": "https://api.example.invalid", "GITHUB_REPOSITORY": "Example/llm-proxy",
             "GITHUB_EVENT_NAME": "workflow_run", "GITHUB_RUN_ID": "345", "GITHUB_RUN_ATTEMPT": "2",
-            "GH_TOKEN": "synthetic-api-header", "GHCR_TOKEN": "unused-alias-value",
-            "DEPLOY_CAPABILITY": "synthetic-capability", "LLM_PROXY_DEPLOY_CAPABILITY": "unused-alias-value",
+            "EVENT_RELEASE_SHA": RELEASE_FIXTURE, "EVENT_CI_RUN_ID": "123", "EVENT_CI_RUN_ATTEMPT": "2",
             "RELEASE_SHA": RELEASE_FIXTURE, "IMAGE_DIGEST": DIGEST_FIXTURE, "CI_RUN_ID": "123",
             "GHCR_LOGIN": "/fixture/login", "GHCR_ACTOR": "fixture-actor",
             "CUTOVER_RESULT": cutover, "GUARD_RESULT": "success",
-            "REJECT_COMMIT": "true" if reject_commit else "false",
         },
     )
     assert result.returncode == status, result.stderr
+    assert script.stat().st_mode & 0o777 == 0o600
     assert trace_path.read_text().splitlines() == calls
 
 
 def run_deploy_provenance(
-    tmp_path: pathlib.Path, *args: str, **overrides: str
+    tmp_path: pathlib.Path, *args: str, response_run_id: int | str | bool = 123, **overrides: str
 ) -> tuple[subprocess.CompletedProcess[str], str]:
     api = tmp_path / "curl"
     api.write_text(
@@ -680,7 +713,7 @@ def run_deploy_provenance(
             "object": {"type": "commit", "sha": RELEASE_FIXTURE},
         }),
         "MOCK_RUN": json.dumps({
-            "id": 123, "head_sha": RELEASE_FIXTURE, "head_branch": "main",
+            "id": response_run_id, "head_sha": RELEASE_FIXTURE, "head_branch": "main",
             "head_repository": {"full_name": repository}, "event": "push",
             "status": "completed", "conclusion": "success", "run_attempt": 2,
             "path": ".github/workflows/ci.yml",
@@ -701,6 +734,15 @@ def test_deploy_resolves_exact_successful_attempt(tmp_path: pathlib.Path, event:
     result, outputs = run_deploy_provenance(tmp_path, "resolve", GITHUB_EVENT_NAME=event)
     assert result.returncode == 0, result.stderr
     assert outputs == f"release_sha={RELEASE_FIXTURE}\nci_run_id=123\nci_run_attempt=2\n"
+
+
+@pytest.mark.parametrize("response_run_id", ["123", 124, True])
+def test_deploy_refuses_non_numeric_or_wrong_run_id(
+    tmp_path: pathlib.Path, response_run_id: int | str | bool,
+) -> None:
+    result, outputs = run_deploy_provenance(tmp_path, "resolve", response_run_id=response_run_id)
+    assert result.returncode == 1
+    assert outputs == ""
 
 
 @pytest.mark.parametrize(("option", "value"), [

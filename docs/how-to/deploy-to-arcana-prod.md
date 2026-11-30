@@ -6,8 +6,10 @@ installed broker, sudo and registry login grants, set the repository variable
 `LLM_PROXY_AUTO_DEPLOY_ENABLED=true`. The successful exact main-push CI attempt
 can then start `Production deploy` in the existing GitHub `production`
 environment.
-Deployment runs are serialized on self-hosted runners. The workflow checks the
-live main tip before GHCR authorization and again before calling the root broker.
+Deployment runs are serialized on self-hosted runners. An active run continues
+when another run arrives. GitHub keeps one pending slot and a new run may
+replace a waiting automatic or manual run. The workflow checks the live main
+tip before GHCR authorization and again before calling the root broker.
 Superseded automatic runs skip cutover. An unavailable or invalid GitHub API
 response blocks deployment.
 
@@ -150,8 +152,11 @@ verification from the same attempt. Manual runs refuse a SHA that is no longer
 the main tip. The Dockerless production job can call only the installed broker; it
 does not read the Docker socket, the production environment file, or the
 mutable deploy tree. The protected production jobs pipe the capability over
-stdin for `deploy`, `commit`, and `rollback`; the secret never appears in
-arguments or output. Read-only `verify-bundle`, `preflight`, `health`, and
+stdin for `deploy`, `commit`, and `rollback`. Credential-bearing Bash steps
+use GitHub's rendered temporary scripts, disable shell tracing, restrict the
+script to mode 0600 at entry, and read credentials into unexported variables
+for stdin transport. Checkout and artifact download use their standard action
+inputs. Read-only `verify-bundle`, `preflight`, `health`, and
 `status` calls do not consume it.
 
 ## Cutover and health gate
