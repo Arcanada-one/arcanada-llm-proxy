@@ -1961,3 +1961,182 @@ def test_missing_access_probe_binaries_abort_with_clear_errors(
     )
     assert no_runuser_probe.returncode == 2
     assert "runuser access probe command is missing" in no_runuser_probe.stderr
+
+
+def workflow_step(workflow_file: pathlib.Path, job: str, name: str) -> dict:
+    workflow = yaml.safe_load(workflow_file.read_text())
+    return next(candidate for candidate in workflow["jobs"][job]["steps"] if candidate.get("name") == name)
+
+
+@pytest.mark.parametrize(("fault", "commands"), [
+    ("none", ["pull", "oci", "release", "marker"]),
+    ("pull", ["pull"]),
+    ("oci", ["pull", "oci"]),
+    ("release", ["pull", "oci", "release"]),
+    ("marker", ["pull", "oci", "release", "marker"]),
+])
+def test_registry_verification_runs_exact_workflow_body(fault, commands):
+    body = workflow_step(CI, "verify-published-image", "Pull and verify exact registry artifact")["run"]
+    stub = r'''
+docker() {
+    local event
+    case "$1 ${2:-}" in
+        'pull ghcr.io/arcanada-one/arcanada-llm-proxy@'*) event=pull ;;
+        'image inspect')
+            if [[ "$4" == *org.opencontainers.image.revision* ]]; then event=oci
+            elif [[ "$4" == *io.arcanada.release_sha* ]]; then event=release
+            else return 99; fi ;;
+        'run --rm')
+            [[ "$*" == *'--network none --entrypoint /bin/cat'* && "${!#}" == /app/app/source-revision ]] || return 99
+            event=marker ;;
+        *) return 99 ;;
+    esac
+    [[ "$*" == *"ghcr.io/arcanada-one/arcanada-llm-proxy@$IMAGE_DIGEST"* ]] || return 99
+    printf '%s\n' "$event" >&2
+    if [[ "$event" == "$FAULT" ]]; then
+        if [[ "$event" == pull ]]; then return 42; fi
+        printf '%s\n' wrong-revision
+    elif [[ "$event" != pull ]]; then
+        printf '%s\n' "$RELEASE_SHA"
+    fi
+}
+'''
+    result = subprocess.run(
+        ["/bin/bash", "-ec", stub + body], text=True, capture_output=True, timeout=5,
+        env={"PATH": os.defpath, "RELEASE_SHA": RELEASE_FIXTURE, "IMAGE_DIGEST": DIGEST_FIXTURE, "FAULT": fault},
+    )
+    assert (result.returncode == 0) == (fault == "none")
+    assert result.stderr.splitlines() == commands
+
+
+@pytest.mark.parametrize(("fault", "calls"), [
+    ("none", ["verify-bundle", "preflight"]),
+    ("sha", []),
+    ("mode", []),
+    ("bundle", []),
+    ("verify-bundle", ["verify-bundle"]),
+    ("preflight", ["verify-bundle", "preflight"]),
+])
+def test_installed_boundary_preflight_uses_exact_workflow_body(fault, calls):
+    body = workflow_step(DEPLOY, "cutover", "Verify installed root boundary")["run"]
+    stub = r'''
+git() {
+    [[ "$FAULT" != sha ]] && printf '%s\n' "$RELEASE_SHA" || printf '%s\n' wrong
+}
+stat() {
+    [[ "$FAULT" != mode ]] && printf '%s\n' root:root:755 || printf '%s\n' root:root:777
+}
+sha256sum() {
+    case "$1" in
+      deploy/llm_proxy_deploy.py) printf '%s\n' helper ;;
+      *@.service) printf '%s\n' service ;;
+      *@.timer) printf '%s\n' timer ;;
+      /usr/local/sbin/arcanada-llm-proxy-deploy)
+        [[ "$FAULT" != bundle ]] && printf '%s\n' helper || printf '%s\n' wrong ;;
+      *) return 99 ;;
+    esac
+}
+sudo() {
+    [[ "$1" == -n && "$2" == /usr/local/sbin/arcanada-llm-proxy-deploy ]] || return 99
+    printf '%s\n' "$3" >&2
+    if [[ "$3" == verify-bundle ]]; then [[ "$4 $5 $6" == 'helper service timer' ]] || return 99; fi
+    [[ "$FAULT" != "$3" ]]
+}
+'''
+    result = subprocess.run(
+        ["/bin/bash", "-ec", stub + body], text=True, capture_output=True, timeout=5,
+        env={"PATH": os.defpath, "RELEASE_SHA": RELEASE_FIXTURE, "FAULT": fault},
+    )
+    assert (result.returncode == 0) == (fault == "none")
+    assert result.stderr.splitlines() == calls
+
+
+@pytest.mark.parametrize(("event", "second_read", "early_skip", "status"), [
+    ("workflow_run", "stale", False, 0),
+    ("workflow_dispatch", "stale", False, 1),
+    ("workflow_run", "error", False, 1),
+    ("workflow_run", "stale", True, 0),
+])
+def test_second_live_read_and_ghcr_logout(tmp_path, event, second_read, early_skip, status):
+    authorize = workflow_step(DEPLOY, "cutover", "Establish GHCR login for this run")
+    activation = workflow_step(DEPLOY, "cutover", "Cut over exact digest")
+    logout = workflow_step(DEPLOY, "cutover", "Remove GHCR credentials")
+    assert activation["if"] == "steps.authorization.outputs.superseded != 'true'"
+    assert logout["if"] == "always() && steps.authorization.outputs.login_attempted == 'true'"
+
+    curl = tmp_path / "curl"
+    curl.write_text(
+        "#!/bin/bash\n"
+        "IFS= read -r header; [[ $header == 'Authorization: Bearer synthetic-token' ]] || exit 99\n"
+        "[[ $TIP != error ]] || exit 22\n"
+        "printf '{\"ref\":\"refs/heads/main\",\"object\":{\"type\":\"commit\",\"sha\":\"%s\"}}\\n200' \"$TIP\"\n"
+    )
+    curl.chmod(0o700)
+    stub = r'''
+sudo() {
+    case "$3" in
+      login) [[ "$(cat)" == synthetic-token ]] || return 99 ;;
+      logout) ;;
+      *) return 99 ;;
+    esac
+    printf '%s\n' "$3" >> "$TRACE"
+}
+'''
+    output = tmp_path / "output"
+    trace = tmp_path / "trace"
+    early_tip = "f" * 40 if early_skip else RELEASE_FIXTURE
+    loader = {key: os.environ[key] for key in ("LD_LIBRARY_PATH",) if key in os.environ}
+    env = {**loader, "PATH": f"{tmp_path}:{os.environ['PATH']}", "GITHUB_EVENT_NAME": event,
+           "GITHUB_API_URL": "https://api.example.invalid", "GITHUB_REPOSITORY": "Dummy/repo",
+           "GITHUB_OUTPUT": str(output), "TRACE": str(trace), "GHCR_LOGIN": "/fixture/login",
+           "GHCR_ACTOR": "fixture", "RELEASE_SHA": RELEASE_FIXTURE, "IMAGE_DIGEST": DIGEST_FIXTURE,
+           "CI_RUN_ID": "123", "GITHUB_RUN_ID": "321", "GITHUB_RUN_ATTEMPT": "1"}
+
+    result = subprocess.run(
+        ["/bin/bash", "-ec", stub + authorize["run"]], cwd=ROOT, timeout=10,
+        env={**env, "TIP": early_tip, "LP_STEP_API_TOKEN": "synthetic-token"}, capture_output=True,
+    )
+    assert result.returncode == 0
+    recorded = output.read_text()
+    if "superseded=true" in recorded:
+        assert early_skip and not trace.exists()
+    else:
+        assert not early_skip and "login_attempted=true" in recorded
+        tip = "f" * 40 if second_read == "stale" else second_read
+        result = subprocess.run(
+            ["/bin/bash", "-ec", stub + activation["run"]], cwd=ROOT, timeout=10,
+            env={**env, "TIP": tip, "LP_STEP_API_TOKEN": "synthetic-token", "LP_STEP_CAPABILITY": "c" * 64},
+            capture_output=True,
+        )
+        assert result.returncode == status
+    if "login_attempted=true" in recorded:
+        subprocess.run(["/bin/bash", "-ec", stub + logout["run"]], env=env, timeout=5, check=True)
+        assert trace.read_text().splitlines() == ["login", "logout"]
+    assert "activation_attempted" not in output.read_text()
+
+
+@pytest.mark.parametrize("damaged", [None, "helper", "service", "timer"])
+def test_installer_exact_bundle_prefix_in_sandbox(tmp_path, damaged):
+    import hashlib
+
+    copied = tmp_path / "deploy"
+    copied.mkdir()
+    bundle = {"helper": ROOT / "deploy/llm_proxy_deploy.py", "service": SERVICE, "timer": TIMER}
+    for path in bundle.values():
+        shutil.copyfile(path, copied / path.name)
+    digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in bundle.values()]
+    if damaged:
+        (copied / bundle[damaged].name).write_text("deliberately different fixture bytes\n")
+    prefix = INSTALLER.read_text().split("# INFRA-0417:", 1)[0]
+    assert prefix.count('test "$(sha256sum') == 3
+    assert "systemctl" not in prefix and "install -" not in prefix
+    fixture = copied / INSTALLER.name
+    fixture.write_text(prefix + "\nprintf 'exact bundle accepted\\n'\n")
+    stubs = tmp_path / "fixture-env"
+    stubs.write_text("id() { printf '0\\n'; }\nsudo() { exit 91; }\nrunuser() { exit 92; }\nhostname() { exit 93; }\n")
+    result = subprocess.run(
+        ["/bin/bash", str(fixture), *digests, "d" * 64], cwd=tmp_path,
+        env={"PATH": os.defpath, "BASH_ENV": str(stubs)}, text=True, capture_output=True, timeout=5,
+    )
+    assert result.returncode == (0 if damaged is None else 1)
+    assert ("exact bundle accepted" in result.stdout) == (damaged is None)
