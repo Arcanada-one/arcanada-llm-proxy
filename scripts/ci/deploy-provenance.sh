@@ -3,8 +3,39 @@ set -euo pipefail
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
+validate_github_json() {
+  # jq keeps the last value of a duplicate member. Validate the original bytes
+  # first, then pass the unchanged body to the endpoint-specific jq checks.
+  python3 -I -c '
+import json
+import sys
+
+
+def unique_members(pairs):
+    members = {}
+    for key, value in pairs:
+        if key in members:
+            raise ValueError("duplicate JSON member")
+        members[key] = value
+    return members
+
+
+def reject_constant(_):
+    raise ValueError("invalid JSON constant")
+
+
+body, separator, status = sys.stdin.buffer.read().rpartition(b"\n")
+if not separator or status != b"200":
+    sys.exit(1)
+try:
+    json.loads(body.decode("utf-8"), object_pairs_hook=unique_members, parse_constant=reject_constant)
+except (ValueError, RecursionError):
+    sys.exit(1)
+sys.stdout.buffer.write(body)
+'
+}
+
 github_json() {
-  local response
   [[ -n "${api_token:-}" && "$api_token" != *$'\r'* && "$api_token" != *$'\n'* ]] ||
     fail 'GitHub API credential is missing or invalid'
   printf 'Authorization: Bearer %s\n' "$api_token" |
@@ -15,12 +46,7 @@ github_json() {
       --header 'X-GitHub-Api-Version: 2022-11-28' \
       --header 'Cache-Control: no-cache' \
       "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/$1" |
-    {
-      # A successful read found a NUL delimiter, which command substitution would drop.
-      if IFS= read -r -d '' response; then return 1; fi
-      [[ "$response" == *$'\n200' ]] || return 1
-      printf '%s' "${response%$'\n200'}"
-    }
+    validate_github_json
 }
 
 current_tip() {

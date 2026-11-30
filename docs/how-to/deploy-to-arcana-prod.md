@@ -12,6 +12,9 @@ replace a waiting automatic or manual run. The workflow checks the live main
 tip before GHCR authorization and again before calling the root broker.
 Superseded automatic runs skip cutover. An unavailable or invalid GitHub API
 response blocks deployment.
+The guard and cutover runners need `curl`, `python3` and `jq` for the
+provenance checks. The JSON decoder rejects duplicate member names before the
+ref, CI run or attempt jobs are read.
 
 ## One-time root bootstrap
 

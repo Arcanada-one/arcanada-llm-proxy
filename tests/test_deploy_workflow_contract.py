@@ -615,7 +615,8 @@ def test_workflow_children_receive_no_credentials(
     script.chmod(0o644)
     assert all(value not in script.read_text() for value in fixtures.values())
     trace_path = tmp_path / "trace"
-    real_tools = {name: shutil.which(name) for name in ("bash", "jq")}
+    validator_trace = tmp_path / "validator-trace"
+    real_tools = {name: shutil.which(name) for name in ("bash", "jq", "python3")}
     guard = (
         f"#!{sys.executable}\n"
         "import json, os, pathlib, sys\n"
@@ -626,6 +627,9 @@ def test_workflow_children_receive_no_credentials(
         "assert not any(value in s for value in fixtures for s in (*sys.argv, *os.environ.values()))\n"
         "tool = pathlib.Path(sys.argv[0]).name\n"
         "args = sys.argv[1:]\n"
+        "if tool == 'python3':\n"
+        f"    with open({str(validator_trace)!r}, 'a') as trace: trace.write('validator\\n')\n"
+        f"    os.execv({real_tools!r}[tool], [tool, *args])\n"
         f"with open({str(trace_path)!r}, 'a') as trace:\n"
         "    trace.write((args[2] if tool == 'sudo' else tool) + '\\n')\n"
         "if tool in {'bash', 'jq'}:\n"
@@ -653,7 +657,7 @@ def test_workflow_children_receive_no_credentials(
         f"    if args[2] == 'commit' and {reject_commit!r}:\n"
         "        sys.exit(1)\n"
     )
-    for tool in ("bash", "curl", "jq", "env", "sudo"):
+    for tool in ("bash", "curl", "jq", "python3", "env", "sudo"):
         stub = tmp_path / tool
         stub.write_text(guard)
         stub.chmod(0o700)
@@ -681,6 +685,8 @@ def test_workflow_children_receive_no_credentials(
     assert result.returncode == status, result.stderr
     assert script.stat().st_mode & 0o777 == 0o644
     assert trace_path.read_text().splitlines() == calls
+    validators = validator_trace.read_text().splitlines() if validator_trace.exists() else []
+    assert validators == ["validator"] * calls.count("curl")
 
 
 def run_deploy_provenance(
@@ -779,6 +785,18 @@ def test_deploy_refuses_mismatched_or_unverified_ci(
 ) -> None:
     result, outputs = run_deploy_provenance(tmp_path, "resolve", **{option: value})
     assert result.returncode == 1
+    assert outputs == ""
+
+
+def test_deploy_refuses_duplicate_attempt_job_count(tmp_path: pathlib.Path) -> None:
+    jobs = (
+        '{"total_count":9,"total_count":2,"jobs":['
+        '{"name":"publish-image","status":"completed","conclusion":"success"},'
+        '{"name":"verify-published-image","status":"completed","conclusion":"success"}]}'
+    )
+    result, outputs = run_deploy_provenance(tmp_path, "resolve", MOCK_JOBS=jobs)
+    assert result.returncode == 1
+    assert "could not read exact CI attempt jobs" in result.stderr
     assert outputs == ""
 
 
@@ -2060,6 +2078,10 @@ sudo() {
     ("workflow_dispatch", "nul", None, 1),
     ("workflow_run", "current", "nul", 1),
     ("workflow_dispatch", "current", "nul", 1),
+    ("workflow_run", "duplicate-sha", None, 1),
+    ("workflow_dispatch", "duplicate-sha", None, 1),
+    ("workflow_run", "current", "duplicate-sha", 1),
+    ("workflow_dispatch", "current", "duplicate-sha", 1),
 ])
 def test_second_live_read_and_ghcr_logout(tmp_path, event, first_read, second_read, status):
     authorize = workflow_step(DEPLOY, "cutover", "Establish GHCR login for this run")
@@ -2076,6 +2098,11 @@ def test_second_live_read_and_ghcr_logout(tmp_path, event, first_read, second_re
         "if [[ $TIP == nul ]]; then\n"
         "  printf '{\"ref\":\"refs/heads/main\",\"object\":{\"type\":\"commit\",\"sha\":\"%s\\0%s\"}}\\n200' "
         "\"${RELEASE_SHA:0:20}\" \"${RELEASE_SHA:20}\"\n"
+        "  exit 0\n"
+        "fi\n"
+        "if [[ $TIP == duplicate-sha ]]; then\n"
+        "  printf '{\"ref\":\"refs/heads/main\",\"object\":{\"type\":\"commit\",\"sha\":\"%s\",\"sha\":\"%s\"}}\\n200' "
+        "\"${RELEASE_SHA//a/f}\" \"$RELEASE_SHA\"\n"
         "  exit 0\n"
         "fi\n"
         "printf '{\"ref\":\"refs/heads/main\",\"object\":{\"type\":\"commit\",\"sha\":\"%s\"}}\\n200' \"$TIP\"\n"
@@ -2121,7 +2148,7 @@ sudo() {
             capture_output=True,
         )
         assert result.returncode == status, result.stderr
-    if "nul" in (first_read, second_read):
+    if {first_read, second_read} & {"nul", "duplicate-sha"}:
         assert b"could not read live main tip" in result.stderr
     if "login_attempted=true" in recorded:
         subprocess.run(["/bin/bash", "-ec", stub + logout["run"]], env=env, timeout=5, check=True)
