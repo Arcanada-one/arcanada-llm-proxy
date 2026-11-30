@@ -33,7 +33,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
-          cache: pip
       - run: pip install -r requirements-dev.txt
       - run: ruff check app/ deploy/ tests/
       - run: pytest --cov=app --cov-report=term
@@ -86,6 +85,7 @@ jobs:
           context: .
           push: true
           tags: ghcr.io/arcanada-one/arcanada-llm-proxy:${{ github.sha }}
+          build-args: SOURCE_REVISION=${{ github.sha }}
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             io.arcanada.release_sha=${{ github.sha }}
@@ -97,15 +97,19 @@ jobs:
         env:
           IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
           RELEASE_SHA: ${{ github.sha }}
+          CI_RUN_ID: ${{ github.run_id }}
+          CI_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
           [[ "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
           jq -n --arg release "${RELEASE_SHA}" --arg digest "${IMAGE_DIGEST}" \
-            '{release_sha: $release, image_digest: $digest}' > published-image.json
+            --arg id "${CI_RUN_ID}" --arg attempt "${CI_RUN_ATTEMPT}" \
+            '{release_sha: $release, image_digest: $digest,
+              ci_run_id: $id, ci_run_attempt: $attempt}' > published-image.json
       - name: Upload immutable publication identity
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: llm-proxy-image-${{ github.sha }}
+          name: llm-proxy-image-${{ github.sha }}-${{ github.run_attempt }}
           path: published-image.json
           if-no-files-found: error
           retention-days: 7
@@ -142,3 +146,5 @@ jobs:
           test "$(docker image inspect --format \
             '{{ index .Config.Labels "io.arcanada.release_sha" }}' \
             "${image}")" = "${RELEASE_SHA}"
+          test "$(docker run --rm --network none --entrypoint /bin/cat \
+            "${image}" /app/app/source-revision)" = "${RELEASE_SHA}"

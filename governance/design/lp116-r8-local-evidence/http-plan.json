@@ -1,0 +1,85 @@
+{
+  "schema": "CanaryPlan/v1",
+  "id": "lp116-r8-local-asgi",
+  "owner": "FINISH author lane",
+  "environment": "candidate-local",
+  "base_url": "http://127.0.0.1:40217",
+  "api_key_env": "LP_LOCAL_CANARY_BEARER",
+  "subject": {
+    "schema": "GitCanarySubject/v1",
+    "commit": "cc37a68356575481b61c0c4ba7dbd2ee835f2314",
+    "tree": "85da63ec736c1dedcd19af4f4abb6b462760a623",
+    "evidence": {
+      "path": "source.json",
+      "sha256": "29ed757061e65a994c73977b2cd8d13ef07ec4a879a7ed1c73280dee51553283",
+      "source_field": "commit"
+    }
+  },
+  "probes": [
+    {
+      "id": "health",
+      "method": "GET",
+      "path": "/health",
+      "entities": [
+        "route:GET /health"
+      ],
+      "expect": {
+        "status_in": [
+          200
+        ],
+        "json_has": [
+          "release_sha",
+          "image_digest"
+        ],
+        "version_key": "release_sha"
+      }
+    },
+    {
+      "id": "chat-auth",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "mutating": true,
+      "entities": [
+        "route:POST /v1/chat/completions"
+      ],
+      "expect": {
+        "status_in": [
+          401
+        ]
+      }
+    },
+    {
+      "id": "chat-strict-boolean",
+      "method": "POST",
+      "path": "/v1/chat/completions?fixture=bad-boolean",
+      "mutating": true,
+      "auth": "api_key",
+      "entities": [
+        "route:POST /v1/chat/completions"
+      ],
+      "expect": {
+        "status_in": [
+          422
+        ]
+      }
+    },
+    {
+      "id": "chat-local-success",
+      "method": "POST",
+      "path": "/v1/chat/completions?fixture=success",
+      "mutating": true,
+      "auth": "api_key",
+      "entities": [
+        "route:POST /v1/chat/completions"
+      ],
+      "expect": {
+        "status_in": [
+          200
+        ],
+        "json_has": [
+          "choices"
+        ]
+      }
+    }
+  ]
+}

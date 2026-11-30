@@ -10,12 +10,17 @@ Verifies:
 
 import json
 import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import respx
 from fastapi.testclient import TestClient
 from httpx import Response
 
+from app import main
 from app.auth import set_shared_secret
 from app.main import app, mc_client
 
@@ -82,6 +87,53 @@ def test_health_no_auth_required(client):
     body = r.json()
     assert body["status"] == "ok"
     assert "version" in body
+
+
+def test_health_reports_release_identity(client, monkeypatch):
+    monkeypatch.setattr(main, "RELEASE_SHA", "a" * 40)
+    monkeypatch.setattr(main, "IMAGE_DIGEST", "sha256:" + "b" * 64)
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json()["release_sha"] == "a" * 40
+    assert response.json()["image_digest"] == "sha256:" + "b" * 64
+
+
+@pytest.mark.parametrize("stamp", ["valid", "missing", "malformed", "unreadable", "bad-digest"])
+def test_health_reads_release_identity_at_startup(tmp_path, stamp):
+    app_copy = tmp_path / "app"
+    shutil.copytree(Path(main.__file__).parent, app_copy, ignore=shutil.ignore_patterns("__pycache__"))
+    revision = "a" * 40
+    digest = "sha256:" + "b" * 64
+    marker = app_copy / "source-revision"
+    if stamp in {"valid", "bad-digest"}:
+        marker.write_text(revision + "\n")
+    elif stamp == "malformed":
+        marker.write_text("invalid-revision\n")
+    elif stamp == "unreadable":
+        marker.mkdir()  # A directory is unreadable as a file even for privileged test users.
+
+    run = subprocess.run(
+        [sys.executable, "-c", """
+import json
+from app.main import app
+from fastapi.testclient import TestClient
+with TestClient(app, client=("127.0.0.1", 50000)) as client:
+    response = client.get("/health")
+    assert response.status_code == 200
+    print(json.dumps(response.json()))
+"""],
+        cwd=tmp_path, capture_output=True, text=True, timeout=15, check=True,
+        env={
+            **{key: os.environ[key] for key in ("PATH", "LD_LIBRARY_PATH") if key in os.environ},
+            "LLM_PROXY_SHARED_SECRET": SECRET,
+            "LLM_PROXY_IMAGE_DIGEST": "malformed" if stamp == "bad-digest" else digest,
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+    )
+    body = json.loads(run.stdout)
+    assert body["release_sha"] == (revision if stamp in {"valid", "bad-digest"} else None)
+    assert body["image_digest"] == (None if stamp == "bad-digest" else digest)
+
 
 
 def test_chat_missing_token_401(client):

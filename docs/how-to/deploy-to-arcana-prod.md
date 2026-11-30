@@ -1,9 +1,20 @@
 # Deploy Arcanada LLM Proxy to arcana-prod
 
 Merging or pushing `main` builds, tests, publishes and verifies an immutable
-GHCR image. It does not change the production container. Production cutover is
-available only through the `Production deploy` `workflow_dispatch`, protected
-by the GitHub `production` environment.
+GHCR image. Automatic deployment is off by default. After Root qualifies the
+installed broker, sudo and registry login grants, set the repository variable
+`LLM_PROXY_AUTO_DEPLOY_ENABLED=true`. The successful exact main-push CI attempt
+can then start `Production deploy` in the existing GitHub `production`
+environment.
+Deployment runs are serialized on self-hosted runners. An active run continues
+when another run arrives. GitHub keeps one pending slot and a new run may
+replace a waiting automatic or manual run. The workflow checks the live main
+tip before GHCR authorization and again before calling the root broker.
+Superseded automatic runs skip cutover. An unavailable or invalid GitHub API
+response blocks deployment.
+The guard and cutover runners need `curl`, `python3` and `jq` for the
+provenance checks. The JSON decoder rejects duplicate member names before the
+ref, CI run or attempt jobs are read.
 
 ## One-time root bootstrap
 
@@ -112,7 +123,10 @@ the root bootstrap channel. Store it in root's Docker credential store (normally
 `--password-stdin`; never pass it through workflow inputs, command arguments,
 the runner environment, or a workspace file. This keeps the existing broker
 design: root pulls the exact digest after validating the CI publication proof;
-the runner never receives Docker socket access or package-pull credentials.
+the runner has no Docker socket access and receives only a separate short-lived
+GitHub token for its login step. Qualify the existing
+`/usr/local/sbin/auth-arcana-ghcr-login` helper and its sudo grant separately
+from the root broker install.
 
 The installer creates:
 
@@ -124,22 +138,29 @@ The installer creates:
 
 It does not restart the application.
 
-## Dispatch a release
+## Dispatch the current release manually
 
 Wait for the main `CI` run to finish successfully. Read its
-`llm-proxy-image-<release-sha>` artifact, then dispatch `Production deploy`
-with:
+`llm-proxy-image-<release-sha>-<ci-run-attempt>` artifact, then dispatch
+`Production deploy` using `workflow_dispatch` on `main` with:
 
 - `release_sha`: the exact 40-character main commit;
 - `image_digest`: the exact `sha256:<64 lowercase hex>` digest;
 - `ci_run_id`: the successful main CI run that published the digest.
 
-The guard binds all three values to the successful push run and its immutable
-artifact. The Dockerless production job can call only the installed broker; it
+The guard checks that publication and registry verification succeeded in the
+same CI attempt and binds all three values to its immutable artifact. If a retry
+only reruns verification, rerun all CI jobs to obtain a publication and
+verification from the same attempt. Manual runs refuse a SHA that is no longer
+the main tip. The Dockerless production job can call only the installed broker; it
 does not read the Docker socket, the production environment file, or the
 mutable deploy tree. The protected production jobs pipe the capability over
-stdin for `deploy`, `commit`, and `rollback`; the secret never appears in
-arguments or output. Read-only `verify-bundle`, `preflight`, `health`, and
+stdin for `deploy`, `commit`, and `rollback`. Credential-bearing Bash steps
+receive credentials only in the individual step environment mappings. Bash
+disables tracing and auto-export, copies the values to unexported variables
+and unsets the incoming environment names before starting any child process.
+The step sends credentials downstream on stdin. Checkout and artifact download
+use their standard pinned action inputs. Read-only `verify-bundle`, `preflight`, `health`, and
 `status` calls do not consume it.
 
 ## Cutover and health gate
@@ -154,11 +175,23 @@ Inside the root boundary the broker:
 5. enables and starts the recurring rollback watchdog before the first
    destructive rename, so the timer survives a host reboot;
 6. starts the candidate on loopback port 4000 and both reviewed networks;
-7. requires container health plus `GET /health = 200`.
+7. requires container health and an HTTP 200 response whose `release_sha` and
+   `image_digest` exactly match the authorized release. CI verifies the SHA
+   baked into the image. The broker supplies the resolved manifest digest to
+   the container at creation and verifies the Docker image reference as well
+   as the value returned by the service.
 
-The final workflow job performs another health check and writes the root-only
-commit record. Until that commit exists, a failed health probe or the
-ten-minute deadline restores the retained container automatically.
+After a cutover attempt, the final workflow job performs another health check
+and asks the broker to commit. Under the watchdog lock, the broker checks that
+the deployment run and attempt own the record and that the release is still
+active and healthy before writing the commit record. A replay of the same
+activation can succeed if its committed release is still active and healthy.
+A different attempt leaves the existing release untouched and fails
+finalization. A watchdog rollback before commit also fails finalization.
+Workflow rollback only applies to a pending activation owned by that attempt.
+Until the commit exists, a failed health probe or the ten-minute deadline
+restores the retained container automatically. Keep automatic deployment
+disabled until Root installs the updated broker from the reviewed checkout.
 
 ## Inspect or roll back
 

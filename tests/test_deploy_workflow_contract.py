@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
+import sys
 
 import pytest
+import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CI = ROOT / ".github" / "workflows" / "ci.yml"
@@ -477,12 +481,21 @@ def test_main_ci_builds_tests_and_publishes_off_prod() -> None:
     assert "ubuntu-latest" not in text
 
 
-def test_production_cutover_is_manual_gated_and_dockerless() -> None:
+def test_production_cutover_routes_current_main_ci_and_manual_dispatch() -> None:
     text = DEPLOY.read_text()
 
     assert "workflow_dispatch:" in text
     assert "push:" not in text
-    assert "workflow_run:" not in text
+    assert "workflows: [CI]\n    branches: [main]\n    types: [completed]" in text
+    assert "github.event.workflow_run.event == 'push'" in text
+    assert "github.event.workflow_run.head_repository.full_name == github.repository" in text
+    assert "github.event.workflow_run.conclusion == 'success'" in text
+    assert "vars.LLM_PROXY_AUTO_DEPLOY_ENABLED == 'true'" in text
+    assert "EVENT_RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}" in text
+    assert "run-id: ${{ steps.resolve.outputs.ci_run_id }}" in text
+    assert "IMAGE_DIGEST: ${{ needs.guard.outputs.image_digest }}" in text
+    assert "cancel-in-progress: false" in text
+    assert "if: always() && needs.cutover.outputs.activation_attempted == 'true'" in text
     assert "environment: production" in text
     assert "runs-on: [self-hosted, linux, arcana-prod-ci]" in text
     assert "release_sha:" in text
@@ -491,13 +504,12 @@ def test_production_cutover_is_manual_gated_and_dockerless() -> None:
     assert "await-authorization" not in text
     assert "sudo -n /usr/local/sbin/arcanada-llm-proxy-deploy deploy" in text
     assert "sudo -n /usr/local/sbin/arcanada-llm-proxy-deploy commit" in text
-    assert "DEPLOY_CAPABILITY: ${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}" in text
     assert text.count("secrets.LLM_PROXY_DEPLOY_CAPABILITY") == 2
-    assert "printf '%s\\n' \"${DEPLOY_CAPABILITY}\" |" in text
+    assert "printf '%s\\n' \"$capability\" |" in text
     assert "secrets.LLM_PROXY_DEPLOY_CAPABILITY" not in text.split("  cutover:", 1)[0]
     for command in ("deploy", "commit", "rollback"):
         assert re.search(
-            rf'printf \'%s\\n\' "\$\{{DEPLOY_CAPABILITY\}}" \|\s+'
+            rf'printf \'%s\\n\' "\$capability" \|\s+'
             rf"sudo -n /usr/local/sbin/arcanada-llm-proxy-deploy (?:\\\s+)?{command}",
             text,
         )
@@ -527,15 +539,315 @@ def test_production_cutover_scopes_and_cleans_ghcr_login() -> None:
     login = cutover.split("      - name: Establish GHCR login for this run\n", 1)[1]
     login, remainder = login.split("      - name: Cut over exact digest\n", 1)
     assert "GHCR_ACTOR: ${{ github.actor }}" in login
-    assert "GHCR_TOKEN: ${{ github.token }}" in login
-    assert "printf '%s' \"${GHCR_TOKEN}\" |" in login
+    assert "api_token=${LP_STEP_API_TOKEN-}" in login
+    assert "printf '%s' \"$api_token\" |" in login
     assert 'sudo -n "${GHCR_LOGIN}" login "${GHCR_ACTOR}"' in login
-    assert login.index("GHCR_TOKEN") < login.index('sudo -n "${GHCR_LOGIN}" login')
+    assert login.index("deploy-provenance.sh current") < login.index('sudo -n "${GHCR_LOGIN}" login')
+    assert "if: steps.authorization.outputs.superseded != 'true'" in remainder
+    assert remainder.index("deploy-provenance.sh current") < remainder.index("activation_attempted=true")
+    assert remainder.index("activation_attempted=true") < remainder.index("sudo -n /usr/local/sbin/arcanada-llm-proxy-deploy deploy")
 
     logout = remainder.split("      - name: Remove GHCR credentials\n", 1)[1]
-    assert "        if: always()\n" in logout
+    assert "if: always() && steps.authorization.outputs.login_attempted == 'true'" in logout
     assert 'run: sudo -n "${GHCR_LOGIN}" logout' in logout
     assert "GHCR_TOKEN" not in logout
+
+
+RELEASE_FIXTURE = "a" * 40
+DIGEST_FIXTURE = "sha256:" + "b" * 64
+
+
+STEP_CREDENTIALS = {
+    "Require exact successful main CI run": {"LP_STEP_API_TOKEN": "${{ github.token }}"},
+    "Establish GHCR login for this run": {"LP_STEP_API_TOKEN": "${{ github.token }}"},
+    "Cut over exact digest": {
+        "LP_STEP_API_TOKEN": "${{ github.token }}",
+        "LP_STEP_CAPABILITY": "${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}",
+    },
+    "Commit green release or restore old container": {
+        "LP_STEP_CAPABILITY": "${{ secrets.LLM_PROXY_DEPLOY_CAPABILITY }}",
+    },
+}
+CREDENTIAL_EXPRESSION = re.compile(r"github\s*\.\s*token|\bsecrets\b", re.IGNORECASE)
+
+
+@pytest.mark.parametrize("workflow_file", [CI, DEPLOY])
+def test_workflow_uses_credentials_only_at_owned_step_boundary(workflow_file: pathlib.Path) -> None:
+    workflow = yaml.safe_load(workflow_file.read_text())
+    jobs = list(workflow["jobs"].values())
+    steps = [step for job in jobs for step in job.get("steps", [])]
+    for section in [workflow, *jobs]:
+        assert not any(CREDENTIAL_EXPRESSION.search(str(value)) for value in section.get("env", {}).values())
+    observed = {}
+    for step in steps:
+        credentials = {
+            key: value for key, value in step.get("env", {}).items()
+            if key.startswith("LP_STEP_") or CREDENTIAL_EXPRESSION.search(str(value))
+        }
+        if credentials:
+            observed[step["name"]] = credentials
+        if workflow_file == DEPLOY:
+            assert "${{" not in step.get("run", "")
+        else:
+            assert not CREDENTIAL_EXPRESSION.search(step.get("run", ""))
+    assert observed == (STEP_CREDENTIALS if workflow_file == DEPLOY else {})
+
+
+@pytest.mark.parametrize(("step", "cutover", "reject_commit", "status", "calls"), [
+    ("Require exact successful main CI run", "success", False, 0, ["bash", *(["curl", "jq"] * 3)]),
+    ("Establish GHCR login for this run", "success", False, 0, ["bash", "curl", "jq", "login"]),
+    ("Cut over exact digest", "success", False, 0, ["bash", "curl", "jq", "deploy"]),
+    ("Commit green release or restore old container", "success", False, 0, ["health", "commit", "status"]),
+    ("Commit green release or restore old container", "failure", False, 1, ["rollback"]),
+    ("Commit green release or restore old container", "success", True, 1, ["health", "commit", "rollback"]),
+])
+def test_workflow_children_receive_no_credentials(
+    tmp_path: pathlib.Path, step: str, cutover: str, reject_commit: bool, status: int, calls: list[str],
+) -> None:
+    workflow = yaml.safe_load(DEPLOY.read_text())
+    body = next(candidate["run"] for job in workflow["jobs"].values()
+                for candidate in job["steps"] if candidate.get("name") == step)
+    capability = "c" * 64
+    fixtures = {"LP_STEP_API_TOKEN": "synthetic-api-header", "LP_STEP_CAPABILITY": capability}
+    step_env = {name: fixtures[name] for name in STEP_CREDENTIALS[step]}
+    script = tmp_path / "workflow-step.sh"
+    script.write_text(body)
+    script.chmod(0o644)
+    assert all(value not in script.read_text() for value in fixtures.values())
+    trace_path = tmp_path / "trace"
+    validator_trace = tmp_path / "validator-trace"
+    real_tools = {name: shutil.which(name) for name in ("bash", "jq", "python3")}
+    guard = (
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        f"fixtures = ('synthetic-api-header', {capability!r})\n"
+        "names = ('GH_TOKEN', 'GHCR_TOKEN', 'DEPLOY_CAPABILITY', 'LLM_PROXY_DEPLOY_CAPABILITY', "
+        "'LP_STEP_API_TOKEN', 'LP_STEP_CAPABILITY', 'api_token', 'capability')\n"
+        "assert not any(name in os.environ for name in names)\n"
+        "assert not any(value in s for value in fixtures for s in (*sys.argv, *os.environ.values()))\n"
+        "tool = pathlib.Path(sys.argv[0]).name\n"
+        "args = sys.argv[1:]\n"
+        "if tool == 'python3':\n"
+        f"    with open({str(validator_trace)!r}, 'a') as trace: trace.write('validator\\n')\n"
+        f"    executable = {real_tools!r}[tool]\n"
+        "    os.execv(executable, [executable, *args])\n"
+        f"with open({str(trace_path)!r}, 'a') as trace:\n"
+        "    trace.write((args[2] if tool == 'sudo' else tool) + '\\n')\n"
+        "if tool in {'bash', 'jq'}:\n"
+        f"    os.execv({real_tools!r}[tool], [tool, *args])\n"
+        "if tool == 'env':\n"
+        "    raise AssertionError('do not launch env to remove exports')\n"
+        "if tool == 'curl':\n"
+        "    assert '--location' not in args and '--write-out' in args\n"
+        "    assert sys.stdin.read() == 'Authorization: Bearer synthetic-api-header\\n'\n"
+        "    if '/git/ref/heads/main' in args[-1]:\n"
+        "        print(json.dumps({'ref':'refs/heads/main','object':{'type':'commit','sha':'a'*40}}))\n"
+        "    elif args[-1].endswith('/actions/runs/123'):\n"
+        "        print(json.dumps({'id':123,'head_sha':'a'*40,'head_branch':'main','event':'push',\n"
+        "            'head_repository':{'full_name':'Example/llm-proxy'},'status':'completed',\n"
+        "            'conclusion':'success','run_attempt':2,'path':'.github/workflows/ci.yml'}))\n"
+        "    else:\n"
+        "        assert args[-1].endswith('/actions/runs/123/attempts/2/jobs?per_page=100')\n"
+        "        print(json.dumps({'total_count':2,'jobs':[{'name':name,'status':'completed','conclusion':'success'}\n"
+        "            for name in ('publish-image','verify-published-image')]}))\n"
+        "    print('200', end='')\n"
+        "elif args[2] == 'login':\n"
+        "    assert sys.stdin.read() == 'synthetic-api-header'\n"
+        "elif args[2] in {'deploy', 'commit', 'rollback'}:\n"
+        f"    assert sys.stdin.read() == {capability + chr(10)!r} and args[-1] == '345-2'\n"
+        f"    if args[2] == 'commit' and {reject_commit!r}:\n"
+        "        sys.exit(1)\n"
+    )
+    for tool in ("bash", "curl", "jq", "python3", "env", "sudo"):
+        stub = tmp_path / tool
+        stub.write_text(guard)
+        stub.chmod(0o700)
+    # setup-python's cached interpreter may need this to resolve libpython.
+    loader_path = os.environ.get("LD_LIBRARY_PATH")
+    loader_environment = {} if loader_path is None else {"LD_LIBRARY_PATH": loader_path}
+    result = subprocess.run(
+        ["/bin/bash", str(script)],
+        cwd=ROOT, text=True, capture_output=True, timeout=10, check=False,
+        env={
+            **loader_environment,
+            **step_env,
+            "api_token": "fixture-local-env",
+            "capability": "fixture-local-env",
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "GITHUB_OUTPUT": str(tmp_path / "output"),
+            "GITHUB_API_URL": "https://api.example.invalid", "GITHUB_REPOSITORY": "Example/llm-proxy",
+            "GITHUB_EVENT_NAME": "workflow_run", "GITHUB_RUN_ID": "345", "GITHUB_RUN_ATTEMPT": "2",
+            "EVENT_RELEASE_SHA": RELEASE_FIXTURE, "EVENT_CI_RUN_ID": "123", "EVENT_CI_RUN_ATTEMPT": "2",
+            "RELEASE_SHA": RELEASE_FIXTURE, "IMAGE_DIGEST": DIGEST_FIXTURE, "CI_RUN_ID": "123",
+            "GHCR_LOGIN": "/fixture/login", "GHCR_ACTOR": "fixture-actor",
+            "CUTOVER_RESULT": cutover, "GUARD_RESULT": "success",
+        },
+    )
+    assert result.returncode == status, result.stderr
+    assert script.stat().st_mode & 0o777 == 0o644
+    assert trace_path.read_text().splitlines() == calls
+    validators = validator_trace.read_text().splitlines() if validator_trace.exists() else []
+    assert validators == ["validator"] * calls.count("curl")
+
+
+def run_deploy_provenance(
+    tmp_path: pathlib.Path, *args: str, response_run_id: int | str | bool = 123, **overrides: str
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    api = tmp_path / "curl"
+    api.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "[[ ! -v GH_TOKEN && \"$*\" != *fixture-api-value* && \"$*\" == *'--header @-'* ]]\n"
+        "[[ \"$*\" != *--location* && \"$*\" == *--write-out* ]]\n"
+        "[[ \"$(cat)\" == 'Authorization: Bearer fixture-api-value' ]]\n"
+        "case \"${!#}\" in\n"
+        "  */git/ref/heads/main) [[ \"$MOCK_TIP\" != error ]]; printf '%s' \"$MOCK_TIP\" ;;\n"
+        "  */actions/runs/123) printf '%s' \"$MOCK_RUN\" ;;\n"
+        "  */actions/runs/123/attempts/2/jobs\\?per_page=100) printf '%s' \"$MOCK_JOBS\" ;;\n"
+        "  *) exit 90 ;;\n"
+        "esac\n"
+        "printf '\\n%s' \"$MOCK_HTTP_STATUS\"\n"
+    )
+    api.chmod(0o700)
+    output_file = tmp_path / "workflow-output"
+    output_file.write_text("")
+    repository = "Example/llm-proxy"
+    jobs = [
+        {"name": name, "status": "completed", "conclusion": "success"}
+        for name in ("publish-image", "verify-published-image")
+    ]
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "GH_TOKEN": "fixture-api-value",
+        "GITHUB_API_URL": "https://api.example.invalid",
+        "GITHUB_REPOSITORY": repository,
+        "GITHUB_OUTPUT": str(output_file),
+        "GITHUB_EVENT_NAME": "workflow_run",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_SHA": RELEASE_FIXTURE,
+        "EVENT_RELEASE_SHA": RELEASE_FIXTURE,
+        "EVENT_CI_RUN_ID": "123",
+        "EVENT_CI_RUN_ATTEMPT": "2",
+        "MANUAL_RELEASE_SHA": RELEASE_FIXTURE,
+        "MANUAL_CI_RUN_ID": "123",
+        "MANUAL_IMAGE_DIGEST": DIGEST_FIXTURE,
+        "RELEASE_SHA": RELEASE_FIXTURE,
+        "CI_RUN_ID": "123",
+        "CI_RUN_ATTEMPT": "2",
+        "MOCK_TIP": json.dumps({
+            "ref": "refs/heads/main",
+            "object": {"type": "commit", "sha": RELEASE_FIXTURE},
+        }),
+        "MOCK_RUN": json.dumps({
+            "id": response_run_id, "head_sha": RELEASE_FIXTURE, "head_branch": "main",
+            "head_repository": {"full_name": repository}, "event": "push",
+            "status": "completed", "conclusion": "success", "run_attempt": 2,
+            "path": ".github/workflows/ci.yml",
+        }),
+        "MOCK_JOBS": json.dumps({"total_count": len(jobs), "jobs": jobs}),
+        "MOCK_HTTP_STATUS": "200",
+        **overrides,
+    }
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts/ci/deploy-provenance.sh"), *args],
+        env=env, input="fixture-api-value\n", capture_output=True, text=True, timeout=10, check=False,
+    )
+    return result, output_file.read_text()
+
+
+@pytest.mark.parametrize("event", ["workflow_run", "workflow_dispatch"])
+def test_deploy_resolves_exact_successful_attempt(tmp_path: pathlib.Path, event: str) -> None:
+    result, outputs = run_deploy_provenance(tmp_path, "resolve", GITHUB_EVENT_NAME=event)
+    assert result.returncode == 0, result.stderr
+    assert outputs == f"release_sha={RELEASE_FIXTURE}\nci_run_id=123\nci_run_attempt=2\n"
+
+
+@pytest.mark.parametrize("response_run_id", ["123", 124, True])
+def test_deploy_refuses_non_numeric_or_wrong_run_id(
+    tmp_path: pathlib.Path, response_run_id: int | str | bool,
+) -> None:
+    result, outputs = run_deploy_provenance(tmp_path, "resolve", response_run_id=response_run_id)
+    assert result.returncode == 1
+    assert outputs == ""
+
+
+@pytest.mark.parametrize(("option", "value"), [
+    ("EVENT_CI_RUN_ATTEMPT", "1"),
+    ("MOCK_RUN", '{"event":"pull_request"}'),
+    ("MOCK_JOBS", '{"total_count":1,"jobs":[{"name":"publish-image","status":"completed","conclusion":"success"}]}'),
+    ("MOCK_JOBS", '{"total_count":2,"jobs":{'
+        '"first":{"name":"publish-image","status":"completed","conclusion":"success"},'
+        '"second":{"name":"verify-published-image","status":"completed","conclusion":"success"}}}'),
+    ("MOCK_JOBS", '{"total_count":"0","jobs":[]}'),
+])
+def test_deploy_refuses_mismatched_or_unverified_ci(
+    tmp_path: pathlib.Path, option: str, value: str
+) -> None:
+    result, outputs = run_deploy_provenance(tmp_path, "resolve", **{option: value})
+    assert result.returncode == 1
+    assert outputs == ""
+
+
+def test_deploy_refuses_duplicate_attempt_job_count(tmp_path: pathlib.Path) -> None:
+    jobs = (
+        '{"total_count":9,"total_count":2,"jobs":['
+        '{"name":"publish-image","status":"completed","conclusion":"success"},'
+        '{"name":"verify-published-image","status":"completed","conclusion":"success"}]}'
+    )
+    result, outputs = run_deploy_provenance(tmp_path, "resolve", MOCK_JOBS=jobs)
+    assert result.returncode == 1
+    assert "could not read exact CI attempt jobs" in result.stderr
+    assert outputs == ""
+
+
+def test_deploy_supersession_and_api_failure_are_distinct(tmp_path: pathlib.Path) -> None:
+    old_tip = json.dumps({
+        "ref": "refs/heads/main", "object": {"type": "commit", "sha": "c" * 40},
+    })
+    automatic, outputs = run_deploy_provenance(tmp_path, "resolve", MOCK_TIP=old_tip)
+    assert automatic.returncode == 0
+    assert outputs == "superseded=true\n"
+    late, _ = run_deploy_provenance(tmp_path, "current", RELEASE_FIXTURE, MOCK_TIP=old_tip)
+    assert (late.returncode, late.stdout) == (0, "false\n")
+    manual, _ = run_deploy_provenance(
+        tmp_path, "current", RELEASE_FIXTURE, MOCK_TIP=old_tip, GITHUB_EVENT_NAME="workflow_dispatch",
+    )
+    assert manual.returncode == 1
+    for response in ("error", '{"ref":"refs/heads/main"}', "{}\n{}"):
+        failure, _ = run_deploy_provenance(tmp_path, "current", RELEASE_FIXTURE, MOCK_TIP=response)
+        assert (failure.returncode, failure.stdout) == (1, "")
+    for suffix in ("\n", " ", "\t"):
+        bad_tip = json.dumps({
+            "ref": "refs/heads/main",
+            "object": {"type": "commit", "sha": RELEASE_FIXTURE + suffix},
+        })
+        failure, _ = run_deploy_provenance(tmp_path, "current", RELEASE_FIXTURE, MOCK_TIP=bad_tip)
+        assert (failure.returncode, failure.stdout) == (1, "")
+    for status in ("201", "302", "404"):
+        failure, _ = run_deploy_provenance(tmp_path, "current", RELEASE_FIXTURE, MOCK_HTTP_STATUS=status)
+        assert (failure.returncode, failure.stdout) == (1, "")
+
+
+def test_deploy_uses_only_digest_bound_to_sha_run_and_attempt(tmp_path: pathlib.Path) -> None:
+    manifest = tmp_path / "published-image.json"
+    value = {
+        "release_sha": RELEASE_FIXTURE, "image_digest": DIGEST_FIXTURE,
+        "ci_run_id": "123", "ci_run_attempt": "2",
+    }
+    manifest.write_text(json.dumps(value))
+    result, outputs = run_deploy_provenance(tmp_path, "digest", str(manifest))
+    assert result.returncode == 0
+    assert outputs == f"image_digest={DIGEST_FIXTURE}\n"
+    result, _ = run_deploy_provenance(
+        tmp_path, "digest", str(manifest), GITHUB_EVENT_NAME="workflow_dispatch",
+        MANUAL_IMAGE_DIGEST="sha256:" + "c" * 64,
+    )
+    assert result.returncode == 1
+    manifest.write_text(json.dumps({**value, "ci_run_attempt": "1"}))
+    result, outputs = run_deploy_provenance(tmp_path, "digest", str(manifest))
+    assert result.returncode == 1
+    assert outputs == ""
 
 
 def test_all_touched_workflow_actions_are_commit_pinned() -> None:
@@ -1459,10 +1771,10 @@ def test_sudo_policy_probe_distinguishes_no_grant_from_probe_errors() -> None:
     allowed_grant = (
         "    (root) NOSETENV: NOPASSWD: /usr/local/sbin/arcanada-llm-proxy-deploy "
         "verify-bundle *, /usr/local/sbin/arcanada-llm-proxy-deploy preflight, "
-        "/usr/local/sbin/arcanada-llm-proxy-deploy deploy *, "
+        "/usr/local/sbin/arcanada-llm-proxy-deploy deploy * * * *, "
         "/usr/local/sbin/arcanada-llm-proxy-deploy health *, "
-        "/usr/local/sbin/arcanada-llm-proxy-deploy commit *, "
-        "/usr/local/sbin/arcanada-llm-proxy-deploy rollback *, "
+        "/usr/local/sbin/arcanada-llm-proxy-deploy commit * *, "
+        "/usr/local/sbin/arcanada-llm-proxy-deploy rollback * *, "
         "/usr/local/sbin/arcanada-llm-proxy-deploy status *"
     )
     allowed = "\n".join(
@@ -1668,3 +1980,205 @@ def test_missing_access_probe_binaries_abort_with_clear_errors(
     )
     assert no_runuser_probe.returncode == 2
     assert "runuser access probe command is missing" in no_runuser_probe.stderr
+
+
+def workflow_step(workflow_file: pathlib.Path, job: str, name: str) -> dict:
+    workflow = yaml.safe_load(workflow_file.read_text())
+    return next(candidate for candidate in workflow["jobs"][job]["steps"] if candidate.get("name") == name)
+
+
+@pytest.mark.parametrize(("fault", "commands"), [
+    ("none", ["pull", "oci", "release", "marker"]),
+    ("pull", ["pull"]),
+    ("oci", ["pull", "oci"]),
+    ("release", ["pull", "oci", "release"]),
+    ("marker", ["pull", "oci", "release", "marker"]),
+])
+def test_registry_verification_runs_exact_workflow_body(fault, commands):
+    body = workflow_step(CI, "verify-published-image", "Pull and verify exact registry artifact")["run"]
+    stub = r'''
+docker() {
+    local event
+    case "$1 ${2:-}" in
+        'pull ghcr.io/arcanada-one/arcanada-llm-proxy@'*) event=pull ;;
+        'image inspect')
+            if [[ "$4" == *org.opencontainers.image.revision* ]]; then event=oci
+            elif [[ "$4" == *io.arcanada.release_sha* ]]; then event=release
+            else return 99; fi ;;
+        'run --rm')
+            [[ "$*" == *'--network none --entrypoint /bin/cat'* && "${!#}" == /app/app/source-revision ]] || return 99
+            event=marker ;;
+        *) return 99 ;;
+    esac
+    [[ "$*" == *"ghcr.io/arcanada-one/arcanada-llm-proxy@$IMAGE_DIGEST"* ]] || return 99
+    printf '%s\n' "$event" >&2
+    if [[ "$event" == "$FAULT" ]]; then
+        if [[ "$event" == pull ]]; then return 42; fi
+        printf '%s\n' wrong-revision
+    elif [[ "$event" != pull ]]; then
+        printf '%s\n' "$RELEASE_SHA"
+    fi
+}
+'''
+    result = subprocess.run(
+        ["/bin/bash", "-ec", stub + body], text=True, capture_output=True, timeout=5,
+        env={"PATH": os.defpath, "RELEASE_SHA": RELEASE_FIXTURE, "IMAGE_DIGEST": DIGEST_FIXTURE, "FAULT": fault},
+    )
+    assert (result.returncode == 0) == (fault == "none")
+    assert result.stderr.splitlines() == commands
+
+
+@pytest.mark.parametrize(("fault", "calls"), [
+    ("none", ["verify-bundle", "preflight"]),
+    ("sha", []),
+    ("mode", []),
+    ("bundle", []),
+    ("verify-bundle", ["verify-bundle"]),
+    ("preflight", ["verify-bundle", "preflight"]),
+])
+def test_installed_boundary_preflight_uses_exact_workflow_body(fault, calls):
+    body = workflow_step(DEPLOY, "cutover", "Verify installed root boundary")["run"]
+    stub = r'''
+git() {
+    [[ "$FAULT" != sha ]] && printf '%s\n' "$RELEASE_SHA" || printf '%s\n' wrong
+}
+stat() {
+    [[ "$FAULT" != mode ]] && printf '%s\n' root:root:755 || printf '%s\n' root:root:777
+}
+sha256sum() {
+    case "$1" in
+      deploy/llm_proxy_deploy.py) printf '%s\n' helper ;;
+      *@.service) printf '%s\n' service ;;
+      *@.timer) printf '%s\n' timer ;;
+      /usr/local/sbin/arcanada-llm-proxy-deploy)
+        [[ "$FAULT" != bundle ]] && printf '%s\n' helper || printf '%s\n' wrong ;;
+      *) return 99 ;;
+    esac
+}
+sudo() {
+    [[ "$1" == -n && "$2" == /usr/local/sbin/arcanada-llm-proxy-deploy ]] || return 99
+    printf '%s\n' "$3" >&2
+    if [[ "$3" == verify-bundle ]]; then [[ "$4 $5 $6" == 'helper service timer' ]] || return 99; fi
+    [[ "$FAULT" != "$3" ]]
+}
+'''
+    result = subprocess.run(
+        ["/bin/bash", "-ec", stub + body], text=True, capture_output=True, timeout=5,
+        env={"PATH": os.defpath, "RELEASE_SHA": RELEASE_FIXTURE, "FAULT": fault},
+    )
+    assert (result.returncode == 0) == (fault == "none")
+    assert result.stderr.splitlines() == calls
+
+
+@pytest.mark.parametrize(("event", "first_read", "second_read", "status"), [
+    ("workflow_run", "current", "stale", 0),
+    ("workflow_dispatch", "current", "stale", 1),
+    ("workflow_run", "current", "error", 1),
+    ("workflow_run", "stale", None, 0),
+    ("workflow_run", "nul", None, 1),
+    ("workflow_dispatch", "nul", None, 1),
+    ("workflow_run", "current", "nul", 1),
+    ("workflow_dispatch", "current", "nul", 1),
+    ("workflow_run", "duplicate-sha", None, 1),
+    ("workflow_dispatch", "duplicate-sha", None, 1),
+    ("workflow_run", "current", "duplicate-sha", 1),
+    ("workflow_dispatch", "current", "duplicate-sha", 1),
+])
+def test_second_live_read_and_ghcr_logout(tmp_path, event, first_read, second_read, status):
+    authorize = workflow_step(DEPLOY, "cutover", "Establish GHCR login for this run")
+    activation = workflow_step(DEPLOY, "cutover", "Cut over exact digest")
+    logout = workflow_step(DEPLOY, "cutover", "Remove GHCR credentials")
+    assert activation["if"] == "steps.authorization.outputs.superseded != 'true'"
+    assert logout["if"] == "always() && steps.authorization.outputs.login_attempted == 'true'"
+
+    curl = tmp_path / "curl"
+    curl.write_text(
+        "#!/bin/bash\n"
+        "IFS= read -r header; [[ $header == 'Authorization: Bearer synthetic-token' ]] || exit 99\n"
+        "[[ $TIP != error ]] || exit 22\n"
+        "if [[ $TIP == nul ]]; then\n"
+        "  printf '{\"ref\":\"refs/heads/main\",\"object\":{\"type\":\"commit\",\"sha\":\"%s\\0%s\"}}\\n200' "
+        "\"${RELEASE_SHA:0:20}\" \"${RELEASE_SHA:20}\"\n"
+        "  exit 0\n"
+        "fi\n"
+        "if [[ $TIP == duplicate-sha ]]; then\n"
+        "  printf '{\"ref\":\"refs/heads/main\",\"object\":{\"type\":\"commit\",\"sha\":\"%s\",\"sha\":\"%s\"}}\\n200' "
+        "\"${RELEASE_SHA//a/f}\" \"$RELEASE_SHA\"\n"
+        "  exit 0\n"
+        "fi\n"
+        "printf '{\"ref\":\"refs/heads/main\",\"object\":{\"type\":\"commit\",\"sha\":\"%s\"}}\\n200' \"$TIP\"\n"
+    )
+    curl.chmod(0o700)
+    stub = r'''
+sudo() {
+    case "$3" in
+      login) [[ "$(cat)" == synthetic-token ]] || return 99 ;;
+      logout) ;;
+      *) return 99 ;;
+    esac
+    printf '%s\n' "$3" >> "$TRACE"
+}
+'''
+    output = tmp_path / "output"
+    output.touch()
+    trace = tmp_path / "trace"
+    tips = {"stale": "f" * 40, "current": RELEASE_FIXTURE}
+    loader = {key: os.environ[key] for key in ("LD_LIBRARY_PATH",) if key in os.environ}
+    env = {**loader, "PATH": f"{tmp_path}:{os.environ['PATH']}", "GITHUB_EVENT_NAME": event,
+           "GITHUB_API_URL": "https://api.example.invalid", "GITHUB_REPOSITORY": "Dummy/repo",
+           "GITHUB_OUTPUT": str(output), "TRACE": str(trace), "GHCR_LOGIN": "/fixture/login",
+           "GHCR_ACTOR": "fixture", "RELEASE_SHA": RELEASE_FIXTURE, "IMAGE_DIGEST": DIGEST_FIXTURE,
+           "CI_RUN_ID": "123", "GITHUB_RUN_ID": "321", "GITHUB_RUN_ATTEMPT": "1"}
+
+    result = subprocess.run(
+        ["/bin/bash", "-ec", stub + authorize["run"]], cwd=ROOT, timeout=10,
+        env={**env, "TIP": tips.get(first_read, first_read), "LP_STEP_API_TOKEN": "synthetic-token"},
+        capture_output=True,
+    )
+    assert result.returncode == (status if second_read is None else 0), result.stderr
+    recorded = output.read_text()
+    if second_read is None:
+        assert ("superseded=true" in recorded) == (first_read == "stale")
+        assert not trace.exists()
+    else:
+        assert "login_attempted=true" in recorded
+        result = subprocess.run(
+            ["/bin/bash", "-ec", stub + activation["run"]], cwd=ROOT, timeout=10,
+            env={**env, "TIP": tips.get(second_read, second_read), "LP_STEP_API_TOKEN": "synthetic-token",
+                 "LP_STEP_CAPABILITY": "c" * 64},
+            capture_output=True,
+        )
+        assert result.returncode == status, result.stderr
+    if {first_read, second_read} & {"nul", "duplicate-sha"}:
+        assert b"could not read live main tip" in result.stderr
+    if "login_attempted=true" in recorded:
+        subprocess.run(["/bin/bash", "-ec", stub + logout["run"]], env=env, timeout=5, check=True)
+        assert trace.read_text().splitlines() == ["login", "logout"]
+    assert "activation_attempted" not in output.read_text()
+
+
+@pytest.mark.parametrize("damaged", [None, "helper", "service", "timer"])
+def test_installer_exact_bundle_prefix_in_sandbox(tmp_path, damaged):
+    import hashlib
+
+    copied = tmp_path / "deploy"
+    copied.mkdir()
+    bundle = {"helper": ROOT / "deploy/llm_proxy_deploy.py", "service": SERVICE, "timer": TIMER}
+    for path in bundle.values():
+        shutil.copyfile(path, copied / path.name)
+    digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in bundle.values()]
+    if damaged:
+        (copied / bundle[damaged].name).write_text("deliberately different fixture bytes\n")
+    prefix = INSTALLER.read_text().split("# INFRA-0417:", 1)[0]
+    assert prefix.count('test "$(sha256sum') == 3
+    assert "systemctl" not in prefix and "install -" not in prefix
+    fixture = copied / INSTALLER.name
+    fixture.write_text(prefix + "\nprintf 'exact bundle accepted\\n'\n")
+    stubs = tmp_path / "fixture-env"
+    stubs.write_text("id() { printf '0\\n'; }\nsudo() { exit 91; }\nrunuser() { exit 92; }\nhostname() { exit 93; }\n")
+    result = subprocess.run(
+        ["/bin/bash", str(fixture), *digests, "d" * 64], cwd=tmp_path,
+        env={"PATH": os.defpath, "BASH_ENV": str(stubs)}, text=True, capture_output=True, timeout=5,
+    )
+    assert result.returncode == (0 if damaged is None else 1)
+    assert ("exact bundle accepted" in result.stdout) == (damaged is None)
