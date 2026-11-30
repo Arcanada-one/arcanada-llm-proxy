@@ -7,16 +7,20 @@ github_json() {
   local response
   [[ -n "${api_token:-}" && "$api_token" != *$'\r'* && "$api_token" != *$'\n'* ]] ||
     fail 'GitHub API credential is missing or invalid'
-  response="$(printf 'Authorization: Bearer %s\n' "$api_token" |
+  printf 'Authorization: Bearer %s\n' "$api_token" |
     curl --disable --fail --silent --show-error --noproxy '*' \
       --connect-timeout 5 --max-time 20 --header @- \
       --write-out '\n%{http_code}' \
       --header 'Accept: application/vnd.github+json' \
       --header 'X-GitHub-Api-Version: 2022-11-28' \
       --header 'Cache-Control: no-cache' \
-      "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/$1")" || return 1
-  [[ "$response" == *$'\n200' ]] || return 1
-  printf '%s' "${response%$'\n200'}"
+      "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/$1" |
+    {
+      # A successful read found a NUL delimiter, which command substitution would drop.
+      if IFS= read -r -d '' response; then return 1; fi
+      [[ "$response" == *$'\n200' ]] || return 1
+      printf '%s' "${response%$'\n200'}"
+    }
 }
 
 current_tip() {

@@ -2051,13 +2051,17 @@ sudo() {
     assert result.stderr.splitlines() == calls
 
 
-@pytest.mark.parametrize(("event", "second_read", "early_skip", "status"), [
-    ("workflow_run", "stale", False, 0),
-    ("workflow_dispatch", "stale", False, 1),
-    ("workflow_run", "error", False, 1),
-    ("workflow_run", "stale", True, 0),
+@pytest.mark.parametrize(("event", "first_read", "second_read", "status"), [
+    ("workflow_run", "current", "stale", 0),
+    ("workflow_dispatch", "current", "stale", 1),
+    ("workflow_run", "current", "error", 1),
+    ("workflow_run", "stale", None, 0),
+    ("workflow_run", "nul", None, 1),
+    ("workflow_dispatch", "nul", None, 1),
+    ("workflow_run", "current", "nul", 1),
+    ("workflow_dispatch", "current", "nul", 1),
 ])
-def test_second_live_read_and_ghcr_logout(tmp_path, event, second_read, early_skip, status):
+def test_second_live_read_and_ghcr_logout(tmp_path, event, first_read, second_read, status):
     authorize = workflow_step(DEPLOY, "cutover", "Establish GHCR login for this run")
     activation = workflow_step(DEPLOY, "cutover", "Cut over exact digest")
     logout = workflow_step(DEPLOY, "cutover", "Remove GHCR credentials")
@@ -2069,6 +2073,11 @@ def test_second_live_read_and_ghcr_logout(tmp_path, event, second_read, early_sk
         "#!/bin/bash\n"
         "IFS= read -r header; [[ $header == 'Authorization: Bearer synthetic-token' ]] || exit 99\n"
         "[[ $TIP != error ]] || exit 22\n"
+        "if [[ $TIP == nul ]]; then\n"
+        "  printf '{\"ref\":\"refs/heads/main\",\"object\":{\"type\":\"commit\",\"sha\":\"%s\\0%s\"}}\\n200' "
+        "\"${RELEASE_SHA:0:20}\" \"${RELEASE_SHA:20}\"\n"
+        "  exit 0\n"
+        "fi\n"
         "printf '{\"ref\":\"refs/heads/main\",\"object\":{\"type\":\"commit\",\"sha\":\"%s\"}}\\n200' \"$TIP\"\n"
     )
     curl.chmod(0o700)
@@ -2083,8 +2092,9 @@ sudo() {
 }
 '''
     output = tmp_path / "output"
+    output.touch()
     trace = tmp_path / "trace"
-    early_tip = "f" * 40 if early_skip else RELEASE_FIXTURE
+    tips = {"stale": "f" * 40, "current": RELEASE_FIXTURE}
     loader = {key: os.environ[key] for key in ("LD_LIBRARY_PATH",) if key in os.environ}
     env = {**loader, "PATH": f"{tmp_path}:{os.environ['PATH']}", "GITHUB_EVENT_NAME": event,
            "GITHUB_API_URL": "https://api.example.invalid", "GITHUB_REPOSITORY": "Dummy/repo",
@@ -2094,21 +2104,25 @@ sudo() {
 
     result = subprocess.run(
         ["/bin/bash", "-ec", stub + authorize["run"]], cwd=ROOT, timeout=10,
-        env={**env, "TIP": early_tip, "LP_STEP_API_TOKEN": "synthetic-token"}, capture_output=True,
+        env={**env, "TIP": tips.get(first_read, first_read), "LP_STEP_API_TOKEN": "synthetic-token"},
+        capture_output=True,
     )
-    assert result.returncode == 0
+    assert result.returncode == (status if second_read is None else 0), result.stderr
     recorded = output.read_text()
-    if "superseded=true" in recorded:
-        assert early_skip and not trace.exists()
+    if second_read is None:
+        assert ("superseded=true" in recorded) == (first_read == "stale")
+        assert not trace.exists()
     else:
-        assert not early_skip and "login_attempted=true" in recorded
-        tip = "f" * 40 if second_read == "stale" else second_read
+        assert "login_attempted=true" in recorded
         result = subprocess.run(
             ["/bin/bash", "-ec", stub + activation["run"]], cwd=ROOT, timeout=10,
-            env={**env, "TIP": tip, "LP_STEP_API_TOKEN": "synthetic-token", "LP_STEP_CAPABILITY": "c" * 64},
+            env={**env, "TIP": tips.get(second_read, second_read), "LP_STEP_API_TOKEN": "synthetic-token",
+                 "LP_STEP_CAPABILITY": "c" * 64},
             capture_output=True,
         )
-        assert result.returncode == status
+        assert result.returncode == status, result.stderr
+    if "nul" in (first_read, second_read):
+        assert b"could not read live main tip" in result.stderr
     if "login_attempted=true" in recorded:
         subprocess.run(["/bin/bash", "-ec", stub + logout["run"]], env=env, timeout=5, check=True)
         assert trace.read_text().splitlines() == ["login", "logout"]
