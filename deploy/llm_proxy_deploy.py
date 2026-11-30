@@ -729,16 +729,20 @@ def commit(release_sha: str, activation_id: str | None = None) -> None:
     require_deploy_capability()
     release = validate_release(release_sha)
     with deploy_lock():
-        if activation_id is None:
-            state = load_release(release)
-        else:
-            state = owned_pending_release(release, activation_id)
-            if state is None:
-                print(f"LLM_PROXY_COMMIT_NO_OWNED_ACTIVATION release_sha={release}")
-                return
-        if state.get("status") not in {"deployed", "committed"}:
+        state = load_release(release)
+        phase = state.get("status")
+        committed = state.get("committed")
+        if activation_id is not None:
+            if state.get("activation_id") != validate_activation_id(activation_id):
+                raise DeployError("release activation does not belong to this deployment attempt")
+            if not ((phase == "deployed" and committed is False) or (phase == "committed" and committed is True)):
+                raise DeployError("release activation is neither deployed nor committed")
+        elif phase not in {"deployed", "committed"}:
             raise DeployError("only a deployed release can be committed")
         health(release)
+        if activation_id is not None and committed is True:
+            print(f"LLM_PROXY_COMMIT_ALREADY_ACTIVE release_sha={release}")
+            return
         state.update(
             {
                 "committed": True,

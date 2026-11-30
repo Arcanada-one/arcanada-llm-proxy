@@ -671,9 +671,90 @@ def test_workflow_rollback_binds_pending_state_to_activation(
     monkeypatch.setattr(broker, "recover_after_deploy_error", lambda *_: restored.append(release))
     broker.rollback(release, "345-2")
     assert restored == ([release] if mutates else [])
-    if not mutates:
-        monkeypatch.setattr(broker, "atomic_json", lambda *_: pytest.fail("unexpected record write"))
+
+
+def test_finalization_refuses_watchdog_rollback_after_successful_health(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path,
+) -> None:
+    broker = load_broker()
+    release = "a" * 40
+    image = f"{broker.IMAGE_REPOSITORY}@sha256:" + "b" * 64
+    state = {
+        "release_sha": release, "activation_id": "345-2", "image": image,
+        "committed": False, "status": "deployed", "deadline": 1,
+    }
+    document = healthy_runtime()
+    document["Config"]["Image"] = image
+    record = tmp_path / "release.json"
+    record.touch()
+    monkeypatch.setattr(broker, "require_root", lambda: None)
+    monkeypatch.setattr(broker, "ensure_layout", lambda: None)
+    monkeypatch.setattr(broker, "require_deploy_capability", lambda: None)
+    monkeypatch.setattr(broker, "deploy_lock", contextlib.nullcontext)
+    monkeypatch.setattr(broker, "release_path", lambda _: record)
+    monkeypatch.setattr(broker, "load_release", lambda _: state)
+    monkeypatch.setattr(broker, "inspect_container", lambda: document)
+    monkeypatch.setattr(broker, "release_health_ok", lambda _: True)
+    monkeypatch.setattr(broker.time, "time", lambda: 2)
+
+    def restore(_release, pending):
+        pending.update(status="rolled_back", committed=False)
+        document["Config"]["Image"] = "previous-image"
+
+    monkeypatch.setattr(broker, "recover_after_deploy_error", restore)
+    monkeypatch.setattr(broker, "atomic_json", lambda *_: pytest.fail("unexpected record write"))
+    assert broker.main(["health", release]) == 0
+    assert broker.main(["watchdog", release]) == 0
+    assert broker.main(["commit", release, "345-2"]) == 1
+    assert state["status"] == "rolled_back"
+    assert state["committed"] is False
+
+
+@pytest.mark.parametrize(("phase", "activation", "healthy", "accepted", "writes"), [
+    ("deployed", "345-2", True, True, True),
+    ("deployed", "345-1", True, False, False),
+    ("committed", "345-1", True, False, False),
+    ("committed", "345-2", True, True, False),
+    ("committed", "345-2", False, False, False),
+])
+def test_commit_requires_owned_active_release(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, phase: str,
+    activation: str, healthy: bool, accepted: bool, writes: bool,
+) -> None:
+    broker = load_broker()
+    release = "a" * 40
+    record = tmp_path / "release.json"
+    record.touch()
+    state = {"activation_id": activation, "committed": phase == "committed", "status": phase}
+    events = []
+
+    @contextlib.contextmanager
+    def lock():
+        events.append("lock")
+        yield
+        events.append("unlock")
+
+    def health(_release):
+        events.append("health")
+        if not healthy:
+            raise broker.DeployError("candidate not active")
+
+    monkeypatch.setattr(broker, "deploy_lock", lock)
+    monkeypatch.setattr(broker, "require_deploy_capability", lambda: None)
+    monkeypatch.setattr(broker, "release_path", lambda _: record)
+    monkeypatch.setattr(broker, "load_release", lambda _: state)
+    monkeypatch.setattr(broker, "health", health)
+    monkeypatch.setattr(broker, "atomic_json", lambda *_: events.append("write"))
+    monkeypatch.setattr(broker, "stop_timer", lambda _: events.append("stop"))
+    if accepted:
         broker.commit(release, "345-2")
+        assert state["status"] == "committed"
+        assert state["committed"] is True
+        assert events == (["lock", "health", "write", "stop", "unlock"] if writes else ["lock", "health", "unlock"])
+    else:
+        with pytest.raises(broker.DeployError):
+            broker.commit(release, "345-2")
+        assert events == (["lock", "health"] if activation == "345-2" else ["lock"])
 
 
 @pytest.mark.parametrize(("reported_sha", "reported_digest", "expected"), [

@@ -557,14 +557,15 @@ RELEASE_FIXTURE = "a" * 40
 DIGEST_FIXTURE = "sha256:" + "b" * 64
 
 
-@pytest.mark.parametrize(("step", "cutover", "status", "calls"), [
-    ("Establish GHCR login for this run", "success", 0, ["curl", "jq", "login"]),
-    ("Cut over exact digest", "success", 0, ["curl", "jq", "deploy"]),
-    ("Commit green release or restore old container", "success", 0, ["health", "commit", "status"]),
-    ("Commit green release or restore old container", "failure", 1, ["rollback"]),
+@pytest.mark.parametrize(("step", "cutover", "reject_commit", "status", "calls"), [
+    ("Establish GHCR login for this run", "success", False, 0, ["curl", "jq", "login"]),
+    ("Cut over exact digest", "success", False, 0, ["curl", "jq", "deploy"]),
+    ("Commit green release or restore old container", "success", False, 0, ["health", "commit", "status"]),
+    ("Commit green release or restore old container", "failure", False, 1, ["rollback"]),
+    ("Commit green release or restore old container", "success", True, 1, ["health", "commit", "rollback"]),
 ])
 def test_workflow_children_receive_no_credentials(
-    tmp_path: pathlib.Path, step: str, cutover: str, status: int, calls: list[str],
+    tmp_path: pathlib.Path, step: str, cutover: str, reject_commit: bool, status: int, calls: list[str],
 ) -> None:
     section = DEPLOY.read_text().split(f"      - name: {step}\n", 1)[1]
     contents = section.split("        run: |\n", 1)[1]
@@ -597,6 +598,8 @@ def test_workflow_children_receive_no_credentials(
         "    assert sys.stdin.read() == 'synthetic-api-header'\n"
         "elif args[2] in {'deploy', 'commit', 'rollback'}:\n"
         "    assert sys.stdin.read() == 'synthetic-capability\\n' and args[-1] == '345-2'\n"
+        "    if args[2] == 'commit' and os.environ['REJECT_COMMIT'] == 'true':\n"
+        "        sys.exit(1)\n"
     )
     for tool in ("curl", "jq", "env", "sudo"):
         stub = tmp_path / tool
@@ -620,6 +623,7 @@ def test_workflow_children_receive_no_credentials(
             "RELEASE_SHA": RELEASE_FIXTURE, "IMAGE_DIGEST": DIGEST_FIXTURE, "CI_RUN_ID": "123",
             "GHCR_LOGIN": "/fixture/login", "GHCR_ACTOR": "fixture-actor",
             "CUTOVER_RESULT": cutover, "GUARD_RESULT": "success",
+            "REJECT_COMMIT": "true" if reject_commit else "false",
         },
     )
     assert result.returncode == status, result.stderr

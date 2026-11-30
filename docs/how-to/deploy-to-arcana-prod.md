@@ -172,10 +172,14 @@ Inside the root boundary the broker:
    the container at creation and verifies the Docker image reference as well
    as the value returned by the service.
 
-After a cutover attempt, the final workflow job performs another health check and writes the root-only
-commit record. Workflow commit and rollback require a pending activation
-whose recorded ID matches the current deployment run and attempt. A repeated
-request for an already committed SHA and digest leaves the release untouched.
+After a cutover attempt, the final workflow job performs another health check
+and asks the broker to commit. Under the watchdog lock, the broker checks that
+the deployment run and attempt own the record and that the release is still
+active and healthy before writing the commit record. A replay of the same
+activation can succeed if its committed release is still active and healthy.
+A different attempt leaves the existing release untouched and fails
+finalization. A watchdog rollback before commit also fails finalization.
+Workflow rollback only applies to a pending activation owned by that attempt.
 Until the commit exists, a failed health probe or the ten-minute deadline
 restores the retained container automatically. Keep automatic deployment
 disabled until Root installs the updated broker from the reviewed checkout.

@@ -217,6 +217,7 @@ jobs:
                 rollback "${RELEASE_SHA}" "$activation_id"
             exit 1
           fi
+          # The broker checks ownership, health and commit state under its watchdog lock.
           if ! printf '%s\n' "$capability" |
             sudo -n /usr/local/sbin/arcanada-llm-proxy-deploy commit \
               "${RELEASE_SHA}" "$activation_id"; then
