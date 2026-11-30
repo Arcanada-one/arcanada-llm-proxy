@@ -1,9 +1,12 @@
 # Deploy Arcanada LLM Proxy to arcana-prod
 
 Merging or pushing `main` builds, tests, publishes and verifies an immutable
-GHCR image. It does not change the production container. Production cutover is
-available only through the `Production deploy` `workflow_dispatch`, protected
-by the GitHub `production` environment.
+GHCR image. When that exact main-push CI attempt succeeds, `Production deploy`
+uses its verified digest to enter the existing GitHub `production` environment.
+Deployment runs are serialized on self-hosted runners. The workflow checks the
+live main tip before GHCR authorization and again before calling the root broker.
+Superseded automatic runs skip cutover. An unavailable or invalid GitHub API
+response blocks deployment.
 
 ## One-time root bootstrap
 
@@ -124,18 +127,21 @@ The installer creates:
 
 It does not restart the application.
 
-## Dispatch a release
+## Dispatch the current release manually
 
 Wait for the main `CI` run to finish successfully. Read its
-`llm-proxy-image-<release-sha>` artifact, then dispatch `Production deploy`
-with:
+`llm-proxy-image-<release-sha>-<ci-run-attempt>` artifact, then dispatch
+`Production deploy` using `workflow_dispatch` on `main` with:
 
 - `release_sha`: the exact 40-character main commit;
 - `image_digest`: the exact `sha256:<64 lowercase hex>` digest;
 - `ci_run_id`: the successful main CI run that published the digest.
 
-The guard binds all three values to the successful push run and its immutable
-artifact. The Dockerless production job can call only the installed broker; it
+The guard checks that publication and registry verification succeeded in the
+same CI attempt and binds all three values to its immutable artifact. If a retry
+only reruns verification, rerun all CI jobs to obtain a publication and
+verification from the same attempt. Manual runs refuse a SHA that is no longer
+the main tip. The Dockerless production job can call only the installed broker; it
 does not read the Docker socket, the production environment file, or the
 mutable deploy tree. The protected production jobs pipe the capability over
 stdin for `deploy`, `commit`, and `rollback`; the secret never appears in
@@ -156,7 +162,7 @@ Inside the root boundary the broker:
 6. starts the candidate on loopback port 4000 and both reviewed networks;
 7. requires container health plus `GET /health = 200`.
 
-The final workflow job performs another health check and writes the root-only
+After a cutover attempt, the final workflow job performs another health check and writes the root-only
 commit record. Until that commit exists, a failed health probe or the
 ten-minute deadline restores the retained container automatically.
 

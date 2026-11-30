@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
@@ -477,12 +478,20 @@ def test_main_ci_builds_tests_and_publishes_off_prod() -> None:
     assert "ubuntu-latest" not in text
 
 
-def test_production_cutover_is_manual_gated_and_dockerless() -> None:
+def test_production_cutover_routes_current_main_ci_and_manual_dispatch() -> None:
     text = DEPLOY.read_text()
 
     assert "workflow_dispatch:" in text
     assert "push:" not in text
-    assert "workflow_run:" not in text
+    assert "workflows: [CI]\n    branches: [main]\n    types: [completed]" in text
+    assert "github.event.workflow_run.event == 'push'" in text
+    assert "github.event.workflow_run.head_repository.full_name == github.repository" in text
+    assert "github.event.workflow_run.conclusion == 'success'" in text
+    assert "EVENT_RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}" in text
+    assert "run-id: ${{ steps.resolve.outputs.ci_run_id }}" in text
+    assert "IMAGE_DIGEST: ${{ needs.guard.outputs.image_digest }}" in text
+    assert "queue: max" in text
+    assert "if: always() && needs.cutover.outputs.activation_attempted == 'true'" in text
     assert "environment: production" in text
     assert "runs-on: [self-hosted, linux, arcana-prod-ci]" in text
     assert "release_sha:" in text
@@ -530,12 +539,141 @@ def test_production_cutover_scopes_and_cleans_ghcr_login() -> None:
     assert "GHCR_TOKEN: ${{ github.token }}" in login
     assert "printf '%s' \"${GHCR_TOKEN}\" |" in login
     assert 'sudo -n "${GHCR_LOGIN}" login "${GHCR_ACTOR}"' in login
-    assert login.index("GHCR_TOKEN") < login.index('sudo -n "${GHCR_LOGIN}" login')
+    assert login.index("deploy-provenance.sh current") < login.index('sudo -n "${GHCR_LOGIN}" login')
+    assert "if: steps.authorization.outputs.superseded != 'true'" in remainder
+    assert remainder.index("deploy-provenance.sh current") < remainder.index("activation_attempted=true")
+    assert remainder.index("activation_attempted=true") < remainder.index("sudo -n /usr/local/sbin/arcanada-llm-proxy-deploy deploy")
 
     logout = remainder.split("      - name: Remove GHCR credentials\n", 1)[1]
-    assert "        if: always()\n" in logout
+    assert "if: always() && steps.authorization.outputs.login_attempted == 'true'" in logout
     assert 'run: sudo -n "${GHCR_LOGIN}" logout' in logout
     assert "GHCR_TOKEN" not in logout
+
+
+RELEASE_FIXTURE = "a" * 40
+DIGEST_FIXTURE = "sha256:" + "b" * 64
+
+
+def run_deploy_provenance(
+    tmp_path: pathlib.Path, *args: str, **overrides: str
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    api = tmp_path / "curl"
+    api.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "[[ ! -v GH_TOKEN && \"$*\" != *fixture-api-value* && \"$*\" == *'--header @-'* ]]\n"
+        "[[ \"$(cat)\" == 'Authorization: Bearer fixture-api-value' ]]\n"
+        "case \"${!#}\" in\n"
+        "  */git/ref/heads/main) [[ \"$MOCK_TIP\" != error ]]; printf '%s' \"$MOCK_TIP\" ;;\n"
+        "  */actions/runs/123) printf '%s' \"$MOCK_RUN\" ;;\n"
+        "  */actions/runs/123/attempts/2/jobs\\?per_page=100) printf '%s' \"$MOCK_JOBS\" ;;\n"
+        "  *) exit 90 ;;\n"
+        "esac\n"
+    )
+    api.chmod(0o700)
+    output_file = tmp_path / "workflow-output"
+    output_file.write_text("")
+    repository = "Example/llm-proxy"
+    jobs = [
+        {"name": name, "status": "completed", "conclusion": "success"}
+        for name in ("publish-image", "verify-published-image")
+    ]
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "GH_TOKEN": "fixture-api-value",
+        "GITHUB_API_URL": "https://api.example.invalid",
+        "GITHUB_REPOSITORY": repository,
+        "GITHUB_OUTPUT": str(output_file),
+        "GITHUB_EVENT_NAME": "workflow_run",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_SHA": RELEASE_FIXTURE,
+        "EVENT_RELEASE_SHA": RELEASE_FIXTURE,
+        "EVENT_CI_RUN_ID": "123",
+        "EVENT_CI_RUN_ATTEMPT": "2",
+        "MANUAL_RELEASE_SHA": RELEASE_FIXTURE,
+        "MANUAL_CI_RUN_ID": "123",
+        "MANUAL_IMAGE_DIGEST": DIGEST_FIXTURE,
+        "RELEASE_SHA": RELEASE_FIXTURE,
+        "CI_RUN_ID": "123",
+        "CI_RUN_ATTEMPT": "2",
+        "MOCK_TIP": json.dumps({
+            "ref": "refs/heads/main",
+            "object": {"type": "commit", "sha": RELEASE_FIXTURE},
+        }),
+        "MOCK_RUN": json.dumps({
+            "id": 123, "head_sha": RELEASE_FIXTURE, "head_branch": "main",
+            "head_repository": {"full_name": repository}, "event": "push",
+            "status": "completed", "conclusion": "success", "run_attempt": 2,
+            "path": ".github/workflows/ci.yml",
+        }),
+        "MOCK_JOBS": json.dumps({"total_count": len(jobs), "jobs": jobs}),
+        **overrides,
+    }
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts/ci/deploy-provenance.sh"), *args],
+        env=env, capture_output=True, text=True, timeout=10, check=False,
+    )
+    return result, output_file.read_text()
+
+
+@pytest.mark.parametrize("event", ["workflow_run", "workflow_dispatch"])
+def test_deploy_resolves_exact_successful_attempt(tmp_path: pathlib.Path, event: str) -> None:
+    result, outputs = run_deploy_provenance(tmp_path, "resolve", GITHUB_EVENT_NAME=event)
+    assert result.returncode == 0, result.stderr
+    assert outputs == f"release_sha={RELEASE_FIXTURE}\nci_run_id=123\nci_run_attempt=2\n"
+
+
+@pytest.mark.parametrize(("option", "value"), [
+    ("EVENT_CI_RUN_ATTEMPT", "1"),
+    ("MOCK_RUN", '{"event":"pull_request"}'),
+    ("MOCK_JOBS", '{"total_count":1,"jobs":[{"name":"publish-image","status":"completed","conclusion":"success"}]}'),
+])
+def test_deploy_refuses_mismatched_or_unverified_ci(
+    tmp_path: pathlib.Path, option: str, value: str
+) -> None:
+    result, outputs = run_deploy_provenance(tmp_path, "resolve", **{option: value})
+    assert result.returncode == 1
+    assert outputs == ""
+
+
+def test_deploy_supersession_and_api_failure_are_distinct(tmp_path: pathlib.Path) -> None:
+    old_tip = json.dumps({
+        "ref": "refs/heads/main", "object": {"type": "commit", "sha": "c" * 40},
+    })
+    automatic, outputs = run_deploy_provenance(tmp_path, "resolve", MOCK_TIP=old_tip)
+    assert automatic.returncode == 0
+    assert outputs == "superseded=true\n"
+    late, _ = run_deploy_provenance(tmp_path, "current", RELEASE_FIXTURE, MOCK_TIP=old_tip)
+    assert (late.returncode, late.stdout) == (0, "false\n")
+    manual, _ = run_deploy_provenance(
+        tmp_path, "current", RELEASE_FIXTURE, MOCK_TIP=old_tip, GITHUB_EVENT_NAME="workflow_dispatch",
+    )
+    assert manual.returncode == 1
+    for response in ("error", '{"ref":"refs/heads/main"}', "{}\n{}"):
+        failure, _ = run_deploy_provenance(tmp_path, "current", RELEASE_FIXTURE, MOCK_TIP=response)
+        assert (failure.returncode, failure.stdout) == (1, "")
+
+
+def test_deploy_uses_only_digest_bound_to_sha_run_and_attempt(tmp_path: pathlib.Path) -> None:
+    manifest = tmp_path / "published-image.json"
+    value = {
+        "release_sha": RELEASE_FIXTURE, "image_digest": DIGEST_FIXTURE,
+        "ci_run_id": "123", "ci_run_attempt": "2",
+    }
+    manifest.write_text(json.dumps(value))
+    result, outputs = run_deploy_provenance(tmp_path, "digest", str(manifest))
+    assert result.returncode == 0
+    assert outputs == f"image_digest={DIGEST_FIXTURE}\n"
+    result, _ = run_deploy_provenance(
+        tmp_path, "digest", str(manifest), GITHUB_EVENT_NAME="workflow_dispatch",
+        MANUAL_IMAGE_DIGEST="sha256:" + "c" * 64,
+    )
+    assert result.returncode == 1
+    manifest.write_text(json.dumps({**value, "ci_run_attempt": "1"}))
+    result, outputs = run_deploy_provenance(tmp_path, "digest", str(manifest))
+    assert result.returncode == 1
+    assert outputs == ""
 
 
 def test_all_touched_workflow_actions_are_commit_pinned() -> None:

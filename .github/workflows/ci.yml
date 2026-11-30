@@ -97,15 +97,19 @@ jobs:
         env:
           IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
           RELEASE_SHA: ${{ github.sha }}
+          CI_RUN_ID: ${{ github.run_id }}
+          CI_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
           [[ "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
           jq -n --arg release "${RELEASE_SHA}" --arg digest "${IMAGE_DIGEST}" \
-            '{release_sha: $release, image_digest: $digest}' > published-image.json
+            --arg id "${CI_RUN_ID}" --arg attempt "${CI_RUN_ATTEMPT}" \
+            '{release_sha: $release, image_digest: $digest,
+              ci_run_id: $id, ci_run_attempt: $attempt}' > published-image.json
       - name: Upload immutable publication identity
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: llm-proxy-image-${{ github.sha }}
+          name: llm-proxy-image-${{ github.sha }}-${{ github.run_attempt }}
           path: published-image.json
           if-no-files-found: error
           retention-days: 7

@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+github_json() {
+  [[ -n "${GH_TOKEN:-}" && "$GH_TOKEN" != *$'\r'* && "$GH_TOKEN" != *$'\n'* ]] ||
+    fail 'GitHub API credential is missing or invalid'
+  printf 'Authorization: Bearer %s\n' "$GH_TOKEN" |
+    env -u GH_TOKEN curl --disable --fail --silent --show-error --noproxy '*' \
+      --connect-timeout 5 --max-time 20 --header @- \
+      --header 'Accept: application/vnd.github+json' \
+      --header 'X-GitHub-Api-Version: 2022-11-28' \
+      --header 'Cache-Control: no-cache' \
+      "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/$1"
+}
+
+current_tip() {
+  local release="$1" response tip
+  [[ "$release" =~ ^[0-9a-f]{40}$ ]] || fail 'invalid release SHA'
+  response="$(github_json git/ref/heads/main)" || fail 'could not read live main tip'
+  tip="$(jq -ers '
+    select(length == 1) | .[0] |
+    select(.ref == "refs/heads/main" and .object.type == "commit") |
+    .object.sha | strings | select(test("^[0-9a-f]{40}$"))
+  ' <<<"$response")" || fail 'invalid live main tip response'
+  if [[ "$tip" == "$release" ]]; then
+    printf 'true\n'
+  elif [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+    printf 'false\n'
+  else
+    fail 'manual deployment requires the current main SHA'
+  fi
+}
+
+resolve_run() {
+  local release run_id attempt response jobs current
+  case "$GITHUB_EVENT_NAME" in
+    workflow_run)
+      release="$EVENT_RELEASE_SHA"
+      run_id="$EVENT_CI_RUN_ID"
+      attempt="$EVENT_CI_RUN_ATTEMPT"
+      [[ "$attempt" =~ ^[1-9][0-9]{0,9}$ ]] || fail 'invalid triggering CI attempt'
+      ;;
+    workflow_dispatch)
+      release="$MANUAL_RELEASE_SHA"
+      run_id="$MANUAL_CI_RUN_ID"
+      attempt=''
+      [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_SHA" == "$release" ]] ||
+        fail 'dispatch must target the requested main SHA'
+      ;;
+    *) fail 'unsupported deploy event' ;;
+  esac
+  [[ "$run_id" =~ ^[1-9][0-9]{0,19}$ ]] || fail 'invalid CI run ID'
+  current="$(current_tip "$release")" || exit 1
+  if [[ "$current" == false ]]; then
+    printf 'superseded=true\n' >>"$GITHUB_OUTPUT"
+    printf 'Skipping superseded automatic release %s\n' "$release"
+    return 0
+  fi
+
+  response="$(github_json "actions/runs/$run_id")" || fail 'could not read CI run'
+  attempt="$(jq -ers --arg release "$release" --arg repo "$GITHUB_REPOSITORY" \
+    --arg id "$run_id" --arg attempt "$attempt" '
+    select(length == 1) | .[0] |
+    select((.id | tostring) == $id and .head_sha == $release and
+      .head_repository.full_name == $repo and .head_branch == "main" and
+      .event == "push" and .status == "completed" and .conclusion == "success" and
+      .path == ".github/workflows/ci.yml") |
+    .run_attempt | numbers | tostring |
+    select(test("^[1-9][0-9]{0,9}$") and ($attempt == "" or . == $attempt))
+  ' <<<"$response")" || fail 'CI run does not match the successful main release attempt'
+
+  jobs="$(github_json "actions/runs/$run_id/attempts/$attempt/jobs?per_page=100")" ||
+    fail 'could not read exact CI attempt jobs'
+  jq -es '
+    select(length == 1) | .[0] |
+    (.total_count == (.jobs | length)) and
+    ([.jobs[] | select(.name == "publish-image" or .name == "verify-published-image")] |
+      length == 2 and
+      ([.[].name] | sort == ["publish-image", "verify-published-image"]) and
+      all(.[]; .status == "completed" and .conclusion == "success"))
+  ' <<<"$jobs" >/dev/null || fail 'exact CI attempt did not publish and verify the image'
+
+  printf 'release_sha=%s\nci_run_id=%s\nci_run_attempt=%s\n' \
+    "$release" "$run_id" "$attempt" >>"$GITHUB_OUTPUT"
+}
+
+published_digest() {
+  local manifest="$1" digest
+  [[ -f "$manifest" && ! -L "$manifest" ]] || fail 'missing publication identity'
+  digest="$(jq -ers --arg release "$RELEASE_SHA" --arg id "$CI_RUN_ID" \
+    --arg attempt "$CI_RUN_ATTEMPT" '
+    select(length == 1) | .[0] |
+    select(.release_sha == $release and .ci_run_id == $id and .ci_run_attempt == $attempt) |
+    .image_digest | strings | select(test("^sha256:[0-9a-f]{64}$"))
+  ' "$manifest")" || fail 'publication identity does not match this CI run attempt'
+  if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$digest" != "$MANUAL_IMAGE_DIGEST" ]]; then
+    fail 'manual digest differs from the verified CI publication'
+  fi
+  printf 'image_digest=%s\n' "$digest" >>"$GITHUB_OUTPUT"
+}
+
+case "${1:-}" in
+  resolve) resolve_run ;;
+  current) current_tip "$2" ;;
+  digest) published_digest "$2" ;;
+  *) fail 'expected resolve, current, or digest' ;;
+esac
