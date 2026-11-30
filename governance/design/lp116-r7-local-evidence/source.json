@@ -1,8 +1,0 @@
-{
-  "schema": "MeasuredGitSource/v1",
-  "commit": "b4a827f6ac8daee08948ac6c564431c5ec92cb3d",
-  "tree": "62df8c7834b89d9eb7fdb2347cd9a2875b3fd96d",
-  "dirty": false,
-  "producer": "candidate-local process/ASGI harness over an exact clean source checkout",
-  "captured_at_utc": "2026-11-30T20:32:26.245447+00:00"
-}

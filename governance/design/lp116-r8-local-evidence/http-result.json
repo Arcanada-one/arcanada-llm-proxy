@@ -35,7 +35,7 @@
  "plan": {
   "digest": "sha256:11b0411b3bb3d589eeb093c1b1c6cd390ce1c35f0aa434d6937ccc834d9979f0",
   "id": "lp116-r8-local-asgi",
-  "path": "/home/dev/aup/claude-work/rv-d285b/lp116-r8-evidence/canary/http-plan.json"
+  "path": "http-plan.json"
  },
  "probes": [
   {

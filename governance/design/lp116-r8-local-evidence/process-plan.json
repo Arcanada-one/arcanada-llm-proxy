@@ -19,13 +19,13 @@
       "id": "registry-verification",
       "kind": "process",
       "argv": [
-        "/usr/bin/bash",
+        "/<toolchain>/bin/bash",
         "--noprofile",
         "--norc",
         "-c",
         "exec \"$@\"",
         "pytest-canary",
-        "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/.venv/bin/python",
+        "/<venv>/bin/python",
         "-m",
         "pytest",
         "-q",
@@ -51,11 +51,11 @@
       "executable_sha256": "bc5945feb8bd26203ebfafea5ce1878bb2e32cb8fb50ab7ae395cfb1e1aaaef1",
       "execution_files": [
         {
-          "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/.github/workflows/ci.yml",
+          "path": "/<repo>/.github/workflows/ci.yml",
           "sha256": "f0421964400b2a61f65d8f985bfbd5af39d67a98479d40ff0a424283f987341f"
         },
         {
-          "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/tests/test_deploy_workflow_contract.py",
+          "path": "/<repo>/tests/test_deploy_workflow_contract.py",
           "sha256": "8f67df7dd4471046aaca52a6736c7c02409f579b095baf7c52d265025efa99ce"
         }
       ],
@@ -72,13 +72,13 @@
       "id": "workflow-cutover",
       "kind": "process",
       "argv": [
-        "/usr/bin/bash",
+        "/<toolchain>/bin/bash",
         "--noprofile",
         "--norc",
         "-c",
         "exec \"$@\"",
         "pytest-canary",
-        "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/.venv/bin/python",
+        "/<venv>/bin/python",
         "-m",
         "pytest",
         "-q",
@@ -105,15 +105,15 @@
       "executable_sha256": "bc5945feb8bd26203ebfafea5ce1878bb2e32cb8fb50ab7ae395cfb1e1aaaef1",
       "execution_files": [
         {
-          "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/.github/workflows/deploy.yml",
+          "path": "/<repo>/.github/workflows/deploy.yml",
           "sha256": "85840ba3213fd9cc352c09a3cf03c6fa95e43478d50ecd507542df43a7dc227b"
         },
         {
-          "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/scripts/ci/deploy-provenance.sh",
+          "path": "/<repo>/scripts/ci/deploy-provenance.sh",
           "sha256": "40c807504fe6ce8914f3392ba4165d76e25a364b9c237106ead9d4b3964872c3"
         },
         {
-          "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/tests/test_deploy_workflow_contract.py",
+          "path": "/<repo>/tests/test_deploy_workflow_contract.py",
           "sha256": "8f67df7dd4471046aaca52a6736c7c02409f579b095baf7c52d265025efa99ce"
         }
       ],
@@ -130,13 +130,13 @@
       "id": "installer-sandbox",
       "kind": "process",
       "argv": [
-        "/usr/bin/bash",
+        "/<toolchain>/bin/bash",
         "--noprofile",
         "--norc",
         "-c",
         "exec \"$@\"",
         "pytest-canary",
-        "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/.venv/bin/python",
+        "/<venv>/bin/python",
         "-m",
         "pytest",
         "-q",
@@ -162,23 +162,23 @@
       "executable_sha256": "bc5945feb8bd26203ebfafea5ce1878bb2e32cb8fb50ab7ae395cfb1e1aaaef1",
       "execution_files": [
         {
-          "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/deploy/install-llm-proxy-deploy.sh",
+          "path": "/<repo>/deploy/install-llm-proxy-deploy.sh",
           "sha256": "4fe7093b7af34499fa9afc592cb0cf4d743b14443918dd93086b2feca3ba7921"
         },
         {
-          "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/deploy/llm_proxy_deploy.py",
+          "path": "/<repo>/deploy/llm_proxy_deploy.py",
           "sha256": "3ba26448720113af956a752f59e681816d56f96b256a4ce5ae0ba6196d1cd044"
         },
         {
-          "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/deploy/arcanada-llm-proxy-rollback@.service",
+          "path": "/<repo>/deploy/arcanada-llm-proxy-rollback@.service",
           "sha256": "eb0032f394c3d4910688c26c362bd62a511b7b074ca3a5249efb228a4f612913"
         },
         {
-          "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/deploy/arcanada-llm-proxy-rollback@.timer",
+          "path": "/<repo>/deploy/arcanada-llm-proxy-rollback@.timer",
           "sha256": "aa5e44c0e60ec2023e2dc950db8096859014ee7f89841e6d7ccd0459f0474e7c"
         },
         {
-          "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/tests/test_deploy_workflow_contract.py",
+          "path": "/<repo>/tests/test_deploy_workflow_contract.py",
           "sha256": "8f67df7dd4471046aaca52a6736c7c02409f579b095baf7c52d265025efa99ce"
         }
       ],
@@ -195,13 +195,13 @@
       "id": "provenance-shell",
       "kind": "process",
       "argv": [
-        "/usr/bin/bash",
+        "/<toolchain>/bin/bash",
         "--noprofile",
         "--norc",
         "-c",
         "exec \"$@\"",
         "pytest-canary",
-        "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/.venv/bin/python",
+        "/<venv>/bin/python",
         "-m",
         "pytest",
         "-q",
@@ -227,11 +227,11 @@
       "executable_sha256": "bc5945feb8bd26203ebfafea5ce1878bb2e32cb8fb50ab7ae395cfb1e1aaaef1",
       "execution_files": [
         {
-          "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/scripts/ci/deploy-provenance.sh",
+          "path": "/<repo>/scripts/ci/deploy-provenance.sh",
           "sha256": "40c807504fe6ce8914f3392ba4165d76e25a364b9c237106ead9d4b3964872c3"
         },
         {
-          "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/tests/test_deploy_workflow_contract.py",
+          "path": "/<repo>/tests/test_deploy_workflow_contract.py",
           "sha256": "8f67df7dd4471046aaca52a6736c7c02409f579b095baf7c52d265025efa99ce"
         }
       ],
@@ -248,13 +248,13 @@
       "id": "app-test-unit",
       "kind": "process",
       "argv": [
-        "/usr/bin/bash",
+        "/<toolchain>/bin/bash",
         "--noprofile",
         "--norc",
         "-c",
         "exec \"$@\"",
         "pytest-canary",
-        "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/.venv/bin/python",
+        "/<venv>/bin/python",
         "-m",
         "pytest",
         "-q",
@@ -278,15 +278,15 @@
       "executable_sha256": "bc5945feb8bd26203ebfafea5ce1878bb2e32cb8fb50ab7ae395cfb1e1aaaef1",
       "execution_files": [
         {
-          "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/tests/test_main.py",
+          "path": "/<repo>/tests/test_main.py",
           "sha256": "17a6a918bc8432a61afd1c6c2aef95cf7d4cd2e08dc44b2db484a1e0bdede0c2"
         },
         {
-          "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/app/main.py",
+          "path": "/<repo>/app/main.py",
           "sha256": "3704aba54a69f56100f256aa68823e4be7291b4d38cf51b2cd0a9256e1551547"
         },
         {
-          "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/app/schemas.py",
+          "path": "/<repo>/app/schemas.py",
           "sha256": "d0f613b8ecef2d856ae1eeec62da33423fe23b73fc65caf855dd3150fdba1317"
         }
       ],
@@ -303,13 +303,13 @@
       "id": "app-startup",
       "kind": "process",
       "argv": [
-        "/usr/bin/bash",
+        "/<toolchain>/bin/bash",
         "--noprofile",
         "--norc",
         "-c",
         "exec \"$@\"",
         "pytest-canary",
-        "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/.venv/bin/python",
+        "/<venv>/bin/python",
         "-m",
         "pytest",
         "-q",
@@ -335,15 +335,15 @@
       "executable_sha256": "bc5945feb8bd26203ebfafea5ce1878bb2e32cb8fb50ab7ae395cfb1e1aaaef1",
       "execution_files": [
         {
-          "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/tests/test_main.py",
+          "path": "/<repo>/tests/test_main.py",
           "sha256": "17a6a918bc8432a61afd1c6c2aef95cf7d4cd2e08dc44b2db484a1e0bdede0c2"
         },
         {
-          "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/app/main.py",
+          "path": "/<repo>/app/main.py",
           "sha256": "3704aba54a69f56100f256aa68823e4be7291b4d38cf51b2cd0a9256e1551547"
         },
         {
-          "path": "/home/dev/aup/claude-work/rv-d285b/arcanada-llm-proxy-r5/app/schemas.py",
+          "path": "/<repo>/app/schemas.py",
           "sha256": "d0f613b8ecef2d856ae1eeec62da33423fe23b73fc65caf855dd3150fdba1317"
         }
       ],
