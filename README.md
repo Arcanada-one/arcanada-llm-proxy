@@ -9,7 +9,7 @@ fallback). Codex 429 / `auth_error` falls back to OpenRouter automatically and s
 the reason in `response.x_arcanada.fallback_reason`.
 
 Phase 2 of [CONN-0045 Codex ecosystem migration](https://github.com/Arcanada-one/datarim).
-Promotes the [LTM-0004 v3 benchmark proxy](https://github.com/Arcanada-one/long-term-memory)
+Promotes the v3 benchmark proxy (private repository)
 to a standalone production service.
 
 ## At a glance
@@ -49,6 +49,12 @@ pytest --cov=app
 pip-audit --strict -r requirements.txt
 ruff check app/ tests/
 ```
+
+## About
+
+Arcanada LLM Proxy is a project of the Laboratory of Autonomous Systems and Technologies (LAST), Arcanada: <https://arcanada.ai/en/>. Contact: mail@arcanada.ai.
+
+Status: Live, as shown on the [project page](https://arcanada.ai/en/ecosystem/arcanada-llm-proxy).
 
 ## License
 
